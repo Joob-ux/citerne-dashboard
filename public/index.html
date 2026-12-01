@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Citerne 40 000 L</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body{margin:0;font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0}
+  header{padding:16px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+  h1{font-size:20px;margin:0}
+  main{padding:0 20px 20px;display:grid;gap:16px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+  .card{background:#1e293b;border-radius:12px;padding:14px}
+  .lbl{font-size:12px;color:#94a3b8}.val{font-size:26px;font-weight:700;margin-top:4px}
+  .jauge{height:10px;background:#334155;border-radius:6px;margin-top:8px;overflow:hidden}
+  .jauge div{height:100%;background:#38bdf8;transition:width .5s}
+  .bas .jauge div{background:#f87171}.bas .val{color:#f87171}
+  button,a.btn{background:#334155;color:#e2e8f0;border:0;border-radius:8px;padding:6px 12px;cursor:pointer;text-decoration:none;font-size:14px}
+  button.on{background:#0284c7}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{padding:6px 8px;text-align:right;border-bottom:1px solid #334155}th:first-child,td:first-child{text-align:left}
+  .etat{font-size:13px}.ok{color:#4ade80}.ko{color:#f87171}
+</style>
+</head>
+<body>
+<header>
+  <h1>Citerne 40 000 L — suivi du niveau</h1>
+  <span class="etat" id="etat">…</span>
+</header>
+<main>
+  <section class="cards">
+    <div class="card" id="cVol"><div class="lbl">Volume</div><div class="val" id="vol">–</div>
+      <div class="jauge"><div id="barre" style="width:0"></div></div></div>
+    <div class="card"><div class="lbl">Remplissage</div><div class="val" id="pct">–</div></div>
+    <div class="card"><div class="lbl">Hauteur d'eau</div><div class="val" id="haut">–</div></div>
+    <div class="card"><div class="lbl">Conso aujourd'hui</div><div class="val" id="consoJ">–</div></div>
+  </section>
+
+  <section class="card">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+      <button data-p="24h" class="on">24 h</button><button data-p="7j">7 j</button>
+      <button data-p="30j">30 j</button><button data-p="1an">1 an</button>
+      <a class="btn" href="/api/export.csv?jours=365" style="margin-left:auto">Export CSV</a>
+    </div>
+    <canvas id="graph" height="110"></canvas>
+  </section>
+
+  <section class="card">
+    <div class="lbl" style="margin-bottom:8px">Bilan journalier (30 jours)</div>
+    <table><thead><tr><th>Jour</th><th>Consommé (L)</th><th>Rempli (L)</th><th>Min (L)</th><th>Max (L)</th></tr></thead>
+    <tbody id="tab"></tbody></table>
+  </section>
+</main>
+<script>
+const SEUIL_BAS = 20; // % alerte
+const fmt = n => n == null ? '–' : Math.round(n).toLocaleString('fr-FR');
+let periode = '24h', chart;
+
+async function j(url){ const r = await fetch(url); return r.json(); }
+
+async function majDerniere(){
+  const m = await j('/api/derniere');
+  if(!m){ etat.textContent='Aucune donnée'; return; }
+  vol.textContent = fmt(m.volume_l)+' L';
+  pct.textContent = m.pct.toFixed(1)+' %';
+  haut.textContent = m.hauteur_cm.toFixed(1)+' cm';
+  barre.style.width = Math.min(100,m.pct)+'%';
+  cVol.classList.toggle('bas', m.pct < SEUIL_BAS);
+  const age = (Date.now() - new Date(m.ts)) / 60000;
+  etat.innerHTML = age < 5
+    ? `<span class="ok">● En ligne</span> — ${new Date(m.ts).toLocaleTimeString('fr-FR')}`
+    : `<span class="ko">● Capteur hors ligne</span> depuis ${Math.round(age)} min`;
+}
+
+async function majGraph(){
+  const s = await j('/api/serie?periode='+periode);
+  const lab = s.map(p => { const d=new Date(p.t);
+    return periode==='24h' ? d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
+                           : d.toLocaleString('fr-FR',{day:'2-digit',month:'2-digit',hour:'2-digit'}); });
+  const data = s.map(p => +p.v);
+  if(!chart){
+    chart = new Chart(graph,{type:'line',data:{labels:lab,datasets:[{label:'Volume (L)',data,
+      borderColor:'#38bdf8',backgroundColor:'rgba(56,189,248,.15)',fill:true,pointRadius:0,tension:.25}]},
+      options:{animation:false,plugins:{legend:{display:false}},
+        scales:{y:{min:0,max:40000,ticks:{color:'#94a3b8'},grid:{color:'#334155'}},
+                x:{ticks:{color:'#94a3b8',maxTicksLimit:10},grid:{display:false}}}}});
+  } else { chart.data.labels=lab; chart.data.datasets[0].data=data; chart.update(); }
+}
+
+async function majConso(){
+  const c = await j('/api/conso?jours=30');
+  tab.innerHTML = c.map(r => `<tr><td>${new Date(r.jour).toLocaleDateString('fr-FR')}</td>
+    <td>${fmt(r.conso_l)}</td><td>${fmt(r.rempli_l)}</td><td>${fmt(r.min_l)}</td><td>${fmt(r.max_l)}</td></tr>`).join('');
+  consoJ.textContent = c[0] ? fmt(c[0].conso_l)+' L' : '–';
+}
+
+document.querySelectorAll('button[data-p]').forEach(b => b.onclick = () => {
+  document.querySelectorAll('button[data-p]').forEach(x => x.classList.remove('on'));
+  b.classList.add('on'); periode = b.dataset.p; majGraph();
+});
+
+function tout(){ majDerniere(); majGraph(); majConso(); }
+tout(); setInterval(tout, 60000);
+</script>
+</body>
+</html>
