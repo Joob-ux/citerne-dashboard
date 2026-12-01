@@ -19,7 +19,7 @@ Le Yún doit être connecté au Wi-Fi (interface web du Yún). Moniteur série :
 
 Test sans Arduino :
 ```
-curl -X POST https://VOTRE-APP.onrender.com/api/mesures -H "Content-Type: application/json" \
+curl -X POST https://citerne-dashboard.onrender.com/api/mesures -H "Content-Type: application/json" \
   -H "x-api-key: VOTRE_CLE" -d '{"d":1.2,"h":106,"v":17500,"pct":43.8,"lpc":2050}'
 ```
 

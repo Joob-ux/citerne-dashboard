@@ -4,7 +4,7 @@
 #include <math.h>
 
 // ================= RESEAU =================
-const char* API_URL = "https://VOTRE-APP.onrender.com/api/mesures";
+const char* API_URL = "https://citerne-dashboard.onrender.com/api/mesures";
 const char* API_KEY = "CHANGE_MOI";          // meme valeur que API_KEY sur le serveur
 const char* CUVE_ID = "citerne1";
 const unsigned long PERIODE_ENVOI = 60000UL; // 1 envoi / minute
