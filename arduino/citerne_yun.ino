@@ -4,9 +4,8 @@
 #include <math.h>
 
 // ================= RESEAU =================
-const char* API_URL = "https://citerne-dashboard.onrender.com/api/mesures";
-const char* API_KEY = "CHANGE_MOI";          // meme valeur que API_KEY sur le serveur
-const char* CUVE_ID = "citerne1";
+const char* API_URL = "https://citerne-dashboard.onrender.com/api/v1/mesures";
+const char* CLE_CAPTEUR = "COLLER_LA_CLE_ICI";  // generee dans l'appli (carte de la cuve)
 const unsigned long PERIODE_ENVOI = 60000UL; // 1 envoi / minute
 
 // ================= PARAMETRES CITERNE =================
@@ -29,6 +28,7 @@ const double FULL_GEO = M_PI * R * R * L * 1000.0;
 const double COEF     = V_NOM / FULL_GEO;
 
 unsigned long dernierEnvoi = 0;
+double ecartMes = 0;
 
 double volumeGeo(double h) {
   if (h <= 0)      return 0.0;
@@ -61,22 +61,23 @@ double mesureMediane() {
     while (j >= 0 && tab[j] > x) { tab[j + 1] = tab[j]; j--; }
     tab[j + 1] = x;
   }
+  ecartMes = tab[(n * 3) / 4] - tab[n / 4];   // dispersion (interquartile) en m
   return tab[n / 2];
 }
 
-// Envoi JSON via curl (cote Linux du Yun). Retourne true si HTTP 2xx.
-bool envoyer(double d, double hCm, double v, double pct, double lpc) {
-  String json = "{\"cuve\":\"" + String(CUVE_ID) + "\",\"d\":" + String(d, 3) +
-                ",\"h\":" + String(hCm, 1) + ",\"v\":" + String(v, 0) +
-                ",\"pct\":" + String(pct, 1) + ",\"lpc\":" + String(lpc, 0) + "}";
+// Envoi via curl (cote Linux du Yun). Le serveur calcule niveau et volume. Retourne true si HTTP 2xx.
+// TLS verifie (pas de -k) : si "HTTP 000", installer les certificats sur le Yun : opkg update && opkg install ca-certificates
+bool envoyer(double dMm, double ecartMm) {
+  String json = "{\"distance_mm\":" + String(dMm, 1) + ",\"ecart_mm\":" + String(ecartMm, 1) +
+                ",\"temp_c\":" + String(TEMP_C, 1) + "}";
   Process p;
   p.begin("curl");
-  p.addParameter("-sk");
+  p.addParameter("-s");
   p.addParameter("-m"); p.addParameter("60");          // Render gratuit : reveil lent
   p.addParameter("-o"); p.addParameter("/dev/null");
   p.addParameter("-w"); p.addParameter("%{http_code}");
   p.addParameter("-H"); p.addParameter("Content-Type: application/json");
-  p.addParameter("-H"); p.addParameter(String("x-api-key: ") + API_KEY);
+  p.addParameter("-H"); p.addParameter(String("Authorization: Bearer ") + CLE_CAPTEUR);
   p.addParameter("-d"); p.addParameter(json);
   p.addParameter(API_URL);
   p.run();
@@ -119,7 +120,7 @@ void loop() {
   Serial.print(" L "); Serial.print(pct, 1); Serial.println(" %");
 
   if (dernierEnvoi == 0 || millis() - dernierEnvoi >= PERIODE_ENVOI) {
-    envoyer(d, h * 100.0, vNom, pct, lParCm);
+    envoyer(d * 1000.0, ecartMes * 1000.0);
     dernierEnvoi = millis();
   }
   delay(1000);

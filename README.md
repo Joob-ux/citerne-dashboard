@@ -1,39 +1,27 @@
-# Citerne 40 000 L — Dashboard + historique
+# Suivi des cuves (capteurs ultrason)
 
-Arduino Yún → `POST /api/mesures` (1/min) → PostgreSQL → dashboard web.
+Arduino Yún + AJ-SR04M → `POST /api/v1/mesures` → PostgreSQL → tableau de bord web (une carte par cuve).
 
-## 1. Serveur (Render)
-1. Créer une base **PostgreSQL** sur Render → copier l'*Internal Database URL*.
-2. Créer un **Web Service** depuis ce repo (Build : `npm install`, Start : `npm start`).
-3. Variables d'environnement :
-   - `DATABASE_URL` = URL de la base
-   - `API_KEY` = un secret (ex. `cit-8f3k2...`)
-   - `SEUIL_L` (optionnel, défaut 200) = variation min. comptée comme conso/remplissage
-4. La table `mesures` est créée automatiquement au démarrage.
+Le capteur envoie seulement la **distance** ; le serveur calcule hauteur, volume et % selon la forme de chaque cuve
+(cylindre couché, cylindre debout, rectangulaire, ou table de jauge).
 
-Local : `PGSSL=false DATABASE_URL=postgres://... API_KEY=test npm start` → http://localhost:3000
-
-## 2. Arduino Yún
-Dans `arduino/citerne_yun.ino`, renseigner `API_URL` et `API_KEY`, puis téléverser.
-Le Yún doit être connecté au Wi-Fi (interface web du Yún). Moniteur série : `Envoi -> HTTP 201` = OK.
-
-Test sans Arduino :
-```
-curl -X POST https://citerne-dashboard.onrender.com/api/mesures -H "Content-Type: application/json" \
-  -H "x-api-key: VOTRE_CLE" -d '{"d":1.2,"h":106,"v":17500,"pct":43.8,"lpc":2050}'
-```
-
-## API
-| Route | Rôle |
+## Variables d'environnement
+| Nom | Rôle |
 |---|---|
-| `POST /api/mesures` | réception capteur (header `x-api-key`) |
-| `GET /api/derniere` | dernière mesure |
-| `GET /api/serie?periode=24h\|7j\|30j\|1an` | courbe moyennée |
-| `GET /api/conso?jours=30` | consommé / rempli / min / max par jour |
-| `GET /api/export.csv?jours=365` | données brutes pour analyse |
+| `DATABASE_URL` | base PostgreSQL |
+| `ADMIN_PASSWORD` | mot de passe admin (≥ 10 car.) |
+| `SESSION_SECRET` | secret de session (≥ 32 car. aléatoires) |
+| `VIEW_PASSWORD` | optionnel : accès lecture seule (client) |
 
-`?cuve=citerne2` sur chaque route pour gérer plusieurs cuves (changer `CUVE_ID` dans le sketch).
+Les tables `cuves` et `mesures` sont créées au démarrage.
 
-## Notes
-- Render gratuit s'endort : 1er envoi après pause ≈ 30–50 s (timeout curl à 60 s). Plan Starter recommandé en production.
-- Volume stocké = 1 ligne/min ≈ 525 000 lignes/an (~50 Mo) — sans souci pour PostgreSQL.
+## Capteur
+1. Dans l'appli, toucher la cuve → « Créer la clé capteur » (affichée une seule fois).
+2. La coller dans `arduino/citerne_yun.ino` (`CLE_CAPTEUR`) et téléverser.
+3. Moniteur série : `Envoi -> HTTP 201` = OK. `HTTP 000` = certificats manquants sur le Yún : `opkg update && opkg install ca-certificates`.
+
+## Sécurité
+- Une clé par capteur, seule son empreinte SHA-256 est stockée ; mesure refusée sans clé valide.
+- Entrées validées (bornes, types), corps limité à 4 Ko, 30 mesures/min max par cuve.
+- Tableau de bord protégé par mot de passe (cookie HttpOnly, SameSite=Strict, signé), 5 essais / 15 min.
+- En-têtes CSP stricte, anti-iframe, HSTS ; TLS vérifié côté Yún (plus de `curl -k`).
