@@ -9,7 +9,7 @@ Le capteur envoie seulement la **distance** ; le serveur calcule hauteur, volume
 | Nom | Rôle |
 |---|---|
 | `DATABASE_URL` | base PostgreSQL |
-| `ADMIN_PASSWORD` | mot de passe admin (≥ 10 car.) |
+| `ADMIN_PASSWORD` | mot de passe admin (≥ 10 car.) ; sans lui la connexion reste fermée |
 | `SESSION_SECRET` | secret de session (≥ 32 car. aléatoires) |
 | `VIEW_PASSWORD` | optionnel : accès lecture seule (client) |
 

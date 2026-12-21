@@ -8,15 +8,18 @@ const PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const VIEW_PASSWORD = process.env.VIEW_PASSWORD || '';      // optionnel : accès lecture seule (client)
 const SESSION_SECRET = process.env.SESSION_SECRET || '';
-if (PROD && (ADMIN_PASSWORD.length < 10 || SESSION_SECRET.length < 32)) {
-  console.error('ADMIN_PASSWORD (>= 10 car.) et SESSION_SECRET (>= 32 car.) sont obligatoires.');
+if (PROD && SESSION_SECRET.length < 32) {
+  console.error('SESSION_SECRET (>= 32 car.) est obligatoire.');
   process.exit(1);
 }
+// Sans ADMIN_PASSWORD (>= 10 car.), la connexion admin reste fermée ; les capteurs peuvent quand même envoyer.
+const ADMIN_OK = ADMIN_PASSWORD.length >= 10;
+if (!ADMIN_OK) console.warn('ADMIN_PASSWORD absent ou trop court (< 10 car.) : connexion admin désactivée.');
 const SECRET = SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.PGSSL === 'false' ? false : { rejectUnauthorized: false },
+  ssl: process.env.PGSSL === 'false' ? false : { rejectUnauthorized: process.env.PGSSL !== 'noverify' },
   max: 5,
 });
 
@@ -90,8 +93,9 @@ const auth = role => (req, res, next) => {
 app.post('/api/login', (req, res) => {
   if (!limiteLogin(req.ip)) return res.status(429).json({ error: 'trop de tentatives, réessaie dans 15 min' });
   const pw = String((req.body || {}).password || '');
+  if (!ADMIN_OK && !VIEW_PASSWORD) return res.status(503).json({ error: 'mot de passe pas encore configuré dans Render (ADMIN_PASSWORD)' });
   let role = null;
-  if (ADMIN_PASSWORD && egal(pw, ADMIN_PASSWORD)) role = 'admin';
+  if (ADMIN_OK && egal(pw, ADMIN_PASSWORD)) role = 'admin';
   else if (VIEW_PASSWORD && egal(pw, VIEW_PASSWORD)) role = 'lecture';
   if (!role) return res.status(401).json({ error: 'mot de passe incorrect' });
   const tok = signer({ role, exp: Date.now() + 7 * 864e5 });
