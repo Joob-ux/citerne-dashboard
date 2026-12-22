@@ -6,16 +6,23 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header><h1>Cuves</h1><div><button id="bAjout" hidden>+ Cuve</button> <button id="bSortie" hidden>Sortir</button></div></header>
+<header><h1 id="titre">Cuves</h1><div><button id="bAjout" hidden>+ Cuve</button> <button id="bSortie" hidden>Sortir</button></div></header>
 
 <form id="login" hidden>
-  <input type="password" id="pw" placeholder="Mot de passe" autocomplete="current-password" required>
+  <input type="password" id="pw" placeholder="Mot de passe ou code d'accès" autocomplete="current-password" required>
   <button>Entrer</button><p class="err" id="errLogin"></p>
 </form>
 
 <div id="alertes" role="status"></div>
 <section id="resume" aria-label="Total en stock" hidden></section>
 <main id="liste"></main>
+<section id="clients" hidden>
+  <h2>Clients</h2>
+  <p>Chaque client a son code et ne voit que ses cuves. Pour lui attribuer une cuve : « Modifier » sur la cuve.</p>
+  <ul id="listeClients"></ul>
+  <form id="fClient"><input id="nomClient" aria-label="Nom du client" placeholder="Nom du client" required maxlength="80"><button>Ajouter</button></form>
+  <p class="err" id="errClient" role="status"></p>
+</section>
 <section id="tel" hidden>
   <h2>Alertes sur téléphone</h2>
   <p id="telEtat"></p>
@@ -36,6 +43,7 @@
     <label>Produit <select name="produit">
       <option value="eau">Eau</option><option value="gasoil">Gasoil</option>
       <option value="super">Super</option><option value="autre">Autre</option></select></label>
+    <label>Client <select name="client_id" id="choixClient"></select></label>
     <div class="g2">
       <label>Diamètre (mm) <input name="diametre_mm" type="number" min="1"></label>
       <label>Longueur (mm) <input name="longueur_mm" type="number" min="1"></label>

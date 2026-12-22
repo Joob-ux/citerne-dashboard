@@ -84,9 +84,11 @@ function lireSession(req) {
     return p.exp > Date.now() ? p : null;
   } catch { return null; }
 }
+// Un code changé ou un client supprimé coupe tout de suite les sessions ouvertes avec l'ancien code.
+const sessionValide = s => s && (s.role !== 'client' || (clients.has(s.client) && clients.get(s.client).code_hash.slice(0, 16) === s.v));
 const auth = role => (req, res, next) => {
   const s = lireSession(req);
-  if (!s || (role === 'admin' && s.role !== 'admin')) return res.status(401).json({ error: 'non autorisé' });
+  if (!sessionValide(s) || (role === 'admin' && s.role !== 'admin')) return res.status(401).json({ error: 'non autorisé' });
   if (req.method !== 'GET') { // anti-CSRF : écritures depuis notre origine uniquement
     const o = req.get('origin');
     if (o && o !== `${req.protocol}://${req.get('host')}`) return res.status(403).json({ error: 'origine refusée' });
@@ -97,12 +99,17 @@ const auth = role => (req, res, next) => {
 app.post('/api/login', (req, res) => {
   if (!limiteLogin(req.ip)) return res.status(429).json({ error: 'trop de tentatives, réessaie dans 15 min' });
   const pw = String((req.body || {}).password || '');
-  if (!ADMIN_OK && !VIEW_PASSWORD) return res.status(503).json({ error: 'mot de passe pas encore configuré dans Render (ADMIN_PASSWORD)' });
-  let role = null;
+  if (!ADMIN_OK && !VIEW_PASSWORD && !clients.size) return res.status(503).json({ error: 'mot de passe pas encore configuré dans Render (ADMIN_PASSWORD)' });
+  let role = null, client = null;
   if (ADMIN_OK && egal(pw, ADMIN_PASSWORD)) role = 'admin';
   else if (VIEW_PASSWORD && egal(pw, VIEW_PASSWORD)) role = 'lecture';
+  else {
+    const h = hashCode(pw);
+    client = [...clients.values()].find(x => x.code_hash === h) || null;
+    if (client) role = 'client';
+  }
   if (!role) return res.status(401).json({ error: 'mot de passe incorrect' });
-  const tok = signer({ role, exp: Date.now() + 7 * 864e5 });
+  const tok = signer({ role, exp: Date.now() + 7 * 864e5, ...(client && { client: client.id, v: client.code_hash.slice(0, 16) }) });
   res.set('Set-Cookie', `sess=${tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${PROD ? '; Secure' : ''}`);
   res.json({ role });
 });
@@ -110,7 +117,17 @@ app.post('/api/logout', (req, res) => {
   res.set('Set-Cookie', 'sess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
   res.json({ ok: true });
 });
-app.get('/api/moi', auth('lecture'), (req, res) => res.json({ role: req.session.role, telegram: TELEGRAM, telephones: telephones.size }));
+app.get('/api/moi', auth('lecture'), (req, res) => {
+  const { role, client } = req.session;
+  res.json({ role, nom: client ? clients.get(client).nom : null, telegram: TELEGRAM, telephones: telephonesDe(client || null).length });
+});
+
+// Code d'accès client : 16 caractères tirés au hasard, sans lettres qui se confondent (0/O, 1/I/L)
+const ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const nouveauCode = () => Array.from({ length: 16 }, () => ALPHABET[crypto.randomInt(ALPHABET.length)]).join('').replace(/(.{4})(?=.)/g, '$1-');
+const hashCode = s => sha256('client:' + s.toUpperCase().replace(/[^0-9A-Z]/g, ''));
+// Seule règle de visibilité : un client ne voit que ses cuves ; pour les autres, la cuve « n'existe pas ».
+const visible = (req, c) => !!c && (req.session.role !== 'client' || c.client_id === req.session.client);
 
 // ---------- Base ----------
 async function init() {
@@ -142,7 +159,14 @@ async function init() {
       cuve_id TEXT NOT NULL REFERENCES cuves(id) ON DELETE CASCADE, type TEXT NOT NULL,
       depuis TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (cuve_id, type)
     );
-    CREATE TABLE IF NOT EXISTS telephones (chat_id TEXT PRIMARY KEY, ajoute_le TIMESTAMPTZ NOT NULL DEFAULT now());`);
+    CREATE TABLE IF NOT EXISTS telephones (chat_id TEXT PRIMARY KEY, ajoute_le TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE TABLE IF NOT EXISTS clients (
+      id TEXT PRIMARY KEY, nom TEXT NOT NULL UNIQUE,
+      code_hash TEXT NOT NULL UNIQUE,             -- sha256 du code d'accès (affiché une seule fois)
+      cree_le TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    ALTER TABLE cuves ADD COLUMN IF NOT EXISTS client_id TEXT REFERENCES clients(id) ON DELETE SET NULL;
+    ALTER TABLE telephones ADD COLUMN IF NOT EXISTS client_id TEXT REFERENCES clients(id) ON DELETE CASCADE;  -- NULL = toutes les cuves`);
   const { rowCount } = await pool.query('SELECT 1 FROM cuves LIMIT 1');
   if (!rowCount) { // cuve de départ (clé à générer depuis l'appli)
     await pool.query(`INSERT INTO cuves (id, nom, forme, diametre_mm, longueur_mm, hauteur_capteur_mm, capacite_l)
@@ -158,7 +182,9 @@ const PAQUET_MS = 30 * 60e3, DETAIL = '7 days', TAMPON_MAX = 50000;
 const cuves = new Map();        // id -> ligne de la table cuves
 const etats = new Map();        // id -> { dernier, vu, anomalie, candidat }
 const enAlerte = new Map();     // id -> Set des types déjà signalés
-const telephones = new Set();
+const clients = new Map();      // id -> ligne de la table clients
+const telephones = new Map();   // chat_id -> client_id (null = reçoit tout)
+const telephonesDe = client => [...telephones].filter(([, c]) => c === client).map(([id]) => id);
 let tampon = [], enVol = [], version = 0, dernierCompactage = 0, ecriture = null;
 const cacheSeries = new Map();
 // Lors d'une mise à jour, l'ancien serveur sauve ses mesures APRÈS le démarrage du nouveau :
@@ -169,7 +195,7 @@ let demarre = 0;
 async function charger() {
   const { rows } = await pool.query(`SELECT c.*, m.ts, m.distance_mm FROM cuves c
     LEFT JOIN LATERAL (SELECT ts, distance_mm FROM mesures WHERE cuve_id = c.id ORDER BY ts DESC LIMIT 1) m ON true`);
-  cuves.clear(); etats.clear(); enAlerte.clear(); telephones.clear();
+  cuves.clear(); etats.clear(); enAlerte.clear(); telephones.clear(); clients.clear();
   for (const { ts, distance_mm, ...c } of rows) {
     cuves.set(c.id, c);
     const t = ts && new Date(ts).getTime();
@@ -177,7 +203,8 @@ async function charger() {
     enAlerte.set(c.id, new Set());
   }
   for (const a of (await pool.query('SELECT cuve_id, type FROM alertes')).rows) enAlerte.get(a.cuve_id)?.add(a.type);
-  for (const t of (await pool.query('SELECT chat_id FROM telephones')).rows) telephones.add(t.chat_id);
+  for (const t of (await pool.query('SELECT chat_id, client_id FROM telephones')).rows) telephones.set(t.chat_id, t.client_id);
+  for (const x of (await pool.query('SELECT id, nom, code_hash FROM clients')).rows) clients.set(x.id, x);
   demarre = Date.now();
 }
 
@@ -223,9 +250,9 @@ async function compacter() {
 }
 
 // ---------- Alertes ----------
-async function prevenir(texte) {
+async function prevenir(texte, ids) {
   let recu = 0;
-  for (const id of telephones) {
+  for (const id of ids) {
     try { await telegram('sendMessage', { chat_id: id, text: texte }); recu++; }
     catch (e) { console.error('Alerte non envoyée :', e.message); }
   }
@@ -234,13 +261,14 @@ async function prevenir(texte) {
 async function surveiller() {
   if (!TELEGRAM || !telephones.size) return;
   for (const c of [...cuves.values()]) {
+    const ids = telephonesDe(null).concat(c.client_id ? telephonesDe(c.client_id) : []);
     const actives = enAlerte.get(c.id), voulu = conditions(c, etats.get(c.id), actives, Date.now());
     for (const type in voulu) {
       const texte = voulu[type];
-      if (texte && !actives.has(type) && await prevenir(texte)) {
+      if (texte && !actives.has(type) && await prevenir(texte, ids)) {
         actives.add(type);
         await pool.query('INSERT INTO alertes (cuve_id, type) SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM cuves WHERE id = $1) ON CONFLICT DO NOTHING', [c.id, type]);
-      } else if (texte === false && actives.has(type) && await prevenir(`${RETOUR[type]} : ${c.nom}.`)) {
+      } else if (texte === false && actives.has(type) && await prevenir(`${RETOUR[type]} : ${c.nom}.`, ids)) {
         actives.delete(type);
         await pool.query('DELETE FROM alertes WHERE cuve_id = $1 AND type = $2', [c.id, type]);
       }
@@ -295,10 +323,12 @@ function validerCuve(b, nouvelle) {
   if (!num(c.seuil_bas_pct, 0, 100)) return 'seuil bas invalide';
   c.periode_s = b.periode_s == null || b.periode_s === '' ? 60 : Number(b.periode_s);
   if (!Number.isInteger(c.periode_s) || c.periode_s < 5 || c.periode_s > 86400) return 'période invalide (5 s à 1 jour)';
+  c.client_id = b.client_id || null;
+  if (c.client_id && !clients.has(c.client_id)) return 'client inconnu';
   return c;
 }
 const COLS = ['nom', 'produit', 'forme', 'diametre_mm', 'longueur_mm', 'largeur_mm', 'hauteur_mm',
-  'hauteur_capteur_mm', 'capacite_l', 'table_jauge', 'seuil_bas_pct', 'periode_s'];
+  'hauteur_capteur_mm', 'capacite_l', 'table_jauge', 'seuil_bas_pct', 'periode_s', 'client_id'];
 
 const etatCuve = (c, e) => {
   const age = e.vu ? (Date.now() - e.vu) / 1000 : null, d = e.dernier;
@@ -344,9 +374,10 @@ app.post('/api/v1/mesures', (req, res) => {
 
 // ---------- Lecture (tableau de bord) ----------
 app.get('/api/cuves', auth('lecture'), (req, res) => {
-  res.json([...cuves.values()].sort((a, b) => a.nom.localeCompare(b.nom, 'fr')).map(c => {
-    const { cle_hash, table_jauge, cree_le, ...pub } = c, e = etats.get(c.id), d = e.dernier;
-    return { ...pub, a_cle: !!cle_hash, ts: d && new Date(d.ts), distance_mm: d && d.distance_mm, niveau_mm: d && d.hauteur_mm,
+  const admin = req.session.role === 'admin';
+  res.json([...cuves.values()].filter(c => visible(req, c)).sort((a, b) => a.nom.localeCompare(b.nom, 'fr')).map(c => {
+    const { cle_hash, table_jauge, cree_le, client_id, ...pub } = c, e = etats.get(c.id), d = e.dernier;
+    return { ...pub, ...(admin && { client: clients.get(client_id)?.nom || null }), a_cle: !!cle_hash, ts: d && new Date(d.ts), distance_mm: d && d.distance_mm, niveau_mm: d && d.hauteur_mm,
       volume_l: d && d.volume_l, pct: d && d.pct, ...etatCuve(c, e) };
   }));
 });
@@ -376,13 +407,13 @@ async function lirePoints(id, duree, pas) {
 
 app.get('/api/cuves/:id/serie', auth('lecture'), async (req, res) => {
   const { id } = req.params, periode = Object.hasOwn(PERIODES, req.query.periode) ? req.query.periode : '24h';
-  if (!cuves.has(id)) return res.status(404).json({ error: 'introuvable' });
+  if (!visible(req, cuves.get(id))) return res.status(404).json({ error: 'introuvable' });
   res.json((await lirePoints(id, ...PERIODES[periode])).map(o => ({ t: new Date(o.t), v: Math.round(o.v), p: Math.round(o.p * 10) / 10 })));
 });
 
 app.get('/api/cuves/:id/bilan', auth('lecture'), async (req, res) => {
   const c = cuves.get(req.params.id);
-  if (!c) return res.status(404).json({ error: 'introuvable' });
+  if (!visible(req, c)) return res.status(404).json({ error: 'introuvable' });
   const pts = await lirePoints(c.id, 31 * 864e5, 600), plein = calcul(c, -1e9).volume_l;
   const b = bilan(pts, plein * 0.04, Date.now(), 30), d = etats.get(c.id)?.dernier;
   res.json({ ...b, autonomie_j: d && b.moyenne_l > 0 ? Math.round(d.volume_l / b.moyenne_l * 10) / 10 : null });
@@ -421,6 +452,7 @@ app.put('/api/cuves/:id', auth('admin'), async (req, res) => {
   const avant = cuves.get(req.params.id), b = { ...req.body };
   if (!avant) return res.status(404).json({ error: 'introuvable' });
   if (b.forme === 'table' && !b.table_jauge) b.table_jauge = avant.table_jauge;   // le formulaire ne montre pas la table
+  if (b.client_id === undefined) b.client_id = avant.client_id;
   const c = validerCuve(b, false);
   if (typeof c === 'string') return res.status(400).json({ error: c });
   const { rows } = await pool.query(`UPDATE cuves SET ${COLS.map((k, i) => `${k}=$${i + 2}`).join(',')} WHERE id=$1 RETURNING *`,
@@ -450,13 +482,48 @@ app.post('/api/cuves/:id/cle', auth('admin'), async (req, res) => {
   res.json({ cle });
 });
 
+// ---------- Clients ----------
+app.get('/api/clients', auth('admin'), (req, res) => {
+  res.json([...clients.values()].sort((a, b) => a.nom.localeCompare(b.nom, 'fr')).map(({ id, nom }) =>
+    ({ id, nom, cuves: [...cuves.values()].filter(c => c.client_id === id).length })));
+});
+app.post('/api/clients', auth('admin'), async (req, res) => {
+  const nom = typeof (req.body || {}).nom === 'string' ? req.body.nom.trim() : '';
+  if (!nom || nom.length > 80) return res.status(400).json({ error: 'nom du client invalide' });
+  const code = nouveauCode(), x = { id: crypto.randomBytes(8).toString('hex'), nom, code_hash: hashCode(code) };
+  try { await pool.query('INSERT INTO clients (id, nom, code_hash) VALUES ($1, $2, $3)', [x.id, x.nom, x.code_hash]); }
+  catch (e) { if (e.code === '23505') return res.status(409).json({ error: 'ce client existe déjà' }); throw e; }
+  clients.set(x.id, x);
+  res.status(201).json({ id: x.id, code });
+});
+app.post('/api/clients/:id/code', auth('admin'), async (req, res) => {
+  const x = clients.get(req.params.id), code = nouveauCode();
+  if (!x) return res.status(404).json({ error: 'introuvable' });
+  await pool.query('UPDATE clients SET code_hash=$2 WHERE id=$1', [x.id, hashCode(code)]);
+  x.code_hash = hashCode(code);
+  res.json({ code });
+});
+// Supprime l'accès et ses téléphones ; les cuves et leur historique restent, sans client.
+app.delete('/api/clients/:id', auth('admin'), async (req, res) => {
+  const { id } = req.params;
+  if (!clients.has(id)) return res.status(404).json({ error: 'introuvable' });
+  await pool.query('DELETE FROM clients WHERE id=$1', [id]);
+  clients.delete(id);
+  for (const c of cuves.values()) if (c.client_id === id) c.client_id = null;
+  for (const t of telephonesDe(id)) telephones.delete(t);
+  res.json({ ok: true });
+});
+
 // ---------- Téléphones (Telegram) ----------
 // Relier : on ouvre le lien du robot avec un code à usage unique, puis on vérifie que le message est arrivé.
+// Portée : l'admin relie des téléphones qui reçoivent tout, un client ceux qui reçoivent ses cuves.
 const limiteTelegram = limiteur(20, 60e3);
-let liaison = null;
-app.use('/api/telegram', auth('admin'), (req, res, next) => {
-  if (!TELEGRAM) return res.status(503).json({ error: 'TELEGRAM_BOT_TOKEN n\'est pas encore configuré dans Render' });
-  if (!limiteTelegram('t')) return res.status(429).json({ error: 'trop de demandes, attends une minute' });
+const liaisons = new Map();   // portée -> { code, exp }
+app.use('/api/telegram', auth('lecture'), (req, res, next) => {
+  if (req.session.role === 'lecture') return res.status(403).json({ error: 'accès en lecture seule' });
+  if (!TELEGRAM) return res.status(503).json({ error: 'les alertes Telegram ne sont pas encore configurées' });
+  req.portee = req.session.role === 'admin' ? null : req.session.client;
+  if (!limiteTelegram(req.portee || 'admin')) return res.status(429).json({ error: 'trop de demandes, attends une minute' });
   next();
 });
 const viaTelegram = f => async (req, res) => {
@@ -464,26 +531,29 @@ const viaTelegram = f => async (req, res) => {
 };
 app.post('/api/telegram/relier', viaTelegram(async (req, res) => {
   const { username } = await telegram('getMe');
-  liaison = { code: crypto.randomBytes(12).toString('base64url'), exp: Date.now() + 10 * 60e3 };
-  res.json({ lien: `https://t.me/${username}?start=${liaison.code}` });
+  const code = crypto.randomBytes(12).toString('base64url');
+  liaisons.set(req.portee, { code, exp: Date.now() + 10 * 60e3 });
+  res.json({ lien: `https://t.me/${username}?start=${code}` });
 }));
 app.post('/api/telegram/verifier', viaTelegram(async (req, res) => {
-  if (!liaison || liaison.exp < Date.now()) return res.status(400).json({ error: 'lien expiré, recommence' });
-  const maj = await telegram('getUpdates', { allowed_updates: ['message'] });
-  const m = maj.find(u => u.message && u.message.text === '/start ' + liaison.code);
+  const l = liaisons.get(req.portee);
+  if (!l || l.exp < Date.now()) return res.status(400).json({ error: 'lien expiré, recommence' });
+  const maj = await telegram('getUpdates', { offset: -100, allowed_updates: ['message'] });
+  const m = maj.find(u => u.message && u.message.text === '/start ' + l.code);
   if (!m) return res.status(404).json({ error: 'message pas encore reçu : appuie sur Démarrer dans Telegram' });
   const id = String(m.message.chat.id);
-  await pool.query('INSERT INTO telephones (chat_id) VALUES ($1) ON CONFLICT DO NOTHING', [id]);
-  telephones.add(id); liaison = null;
+  await pool.query('INSERT INTO telephones (chat_id, client_id) VALUES ($1, $2) ON CONFLICT (chat_id) DO UPDATE SET client_id = $2', [id, req.portee]);
+  telephones.set(id, req.portee); liaisons.delete(req.portee);
   await telegram('sendMessage', { chat_id: id, text: 'Suivi des cuves : ce téléphone recevra les alertes.' });
-  res.json({ telephones: telephones.size });
+  res.json({ telephones: telephonesDe(req.portee).length });
 }));
 app.post('/api/telegram/test', viaTelegram(async (req, res) => {
-  const n = await prevenir('Suivi des cuves : ceci est un test.');
+  const n = await prevenir('Suivi des cuves : ceci est un test.', telephonesDe(req.portee));
   n ? res.json({ recu: n }) : res.status(502).json({ error: 'message non envoyé' });
 }));
 app.post('/api/telegram/delier', async (req, res) => {
-  await pool.query('DELETE FROM telephones'); telephones.clear();
+  await pool.query('DELETE FROM telephones WHERE client_id IS NOT DISTINCT FROM $1', [req.portee]);
+  for (const t of telephonesDe(req.portee)) telephones.delete(t);
   res.json({ telephones: 0 });
 });
 

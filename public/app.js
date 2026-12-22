@@ -48,9 +48,9 @@ function dessin(c) {
 function creerCarte(c) {
   const n = el('article'), b = el('button', 'resume'); b.type = 'button';
   const d = dessin(c), t = {};
-  for (const k of ['nom', 'pct', 'vol', 'etat', 'badge']) t[k] = el('span', k);
+  for (const k of ['nom', 'client', 'pct', 'vol', 'etat', 'badge']) t[k] = el('span', k);
   const texte = el('span', 'texte'); texte.append(t.pct, t.vol, t.badge);
-  b.append(t.nom, d.s, texte, t.etat); n.append(b);
+  b.append(t.nom, t.client, d.s, texte, t.etat); n.append(b);
   b.onclick = () => { ouverte = ouverte === c.id ? null : c.id; detail = null; charger(); };
   return { n, b, t, remplir: d.remplir, forme: c.forme + c.seuil_bas_pct };
 }
@@ -59,6 +59,7 @@ function majCarte(k, c) {
   const muet = c.capteur === 'hors_ligne', est = ouverte === c.id;
   k.n.className = 'cuve ' + c.capteur + ' p-' + (PRODUITS[c.produit] ? c.produit : 'autre') + (c.alerte_bas ? ' bas' : '');
   k.t.nom.textContent = c.nom;
+  k.t.client.textContent = c.client ? 'Client : ' + c.client : '';
   k.t.pct.textContent = c.pct == null ? '–' : Math.round(c.pct) + ' %';
   k.t.vol.textContent = c.volume_l == null ? 'Pas encore de mesure' : fmt(c.volume_l) + ' L' + (c.capacite_l ? ' sur ' + fmt(c.capacite_l) + ' L' : '');
   k.t.badge.textContent = c.alerte_bas ? 'Niveau bas' : muet ? 'Dernière valeur connue' : aVerifier(c) ? 'À vérifier' : '';
@@ -279,7 +280,7 @@ async function charger() {
 
 function afficherLogin() {
   role = null; ouverte = detail = null; $('login').hidden = false; $('liste').replaceChildren(); cartes.clear();
-  $('resume').hidden = $('tel').hidden = true; afficherAlertes([]);
+  $('resume').hidden = $('tel').hidden = $('clients').hidden = true; $('listeClients').replaceChildren(); $('titre').textContent = 'Cuves'; afficherAlertes([]);
   $('bAjout').hidden = $('bSortie').hidden = true;
 }
 
@@ -287,7 +288,9 @@ async function demarrer() {
   let moi;
   try { moi = await api('/api/moi'); } catch { return; }
   role = moi.role;
-  if (role === 'admin') afficherTel(moi.telegram, moi.telephones);
+  $('titre').textContent = moi.nom || 'Cuves';
+  if (role === 'admin' || (role === 'client' && moi.telegram)) afficherTel(moi.telegram, moi.telephones);
+  if (role === 'admin') chargerClients();
   $('login').hidden = true; $('bSortie').hidden = false; $('bAjout').hidden = role !== 'admin';
   charger();
 }
@@ -304,6 +307,7 @@ let enModif = null;   // id de la cuve en cours de modification, null = créatio
 async function ouvrirForm(id = null) {
   const f = $('fCuve').elements;
   $('fCuve').reset(); $('errCuve').textContent = ''; enModif = id;
+  try { await chargerClients(); } catch (e) { if (e.message !== '401') alert(e.message); return; }
   const table = f.forme.querySelector('[value=table]');
   table.hidden = table.disabled = true;
   if (id) {
@@ -324,7 +328,7 @@ $('fCuve').onsubmit = async e => {
   const o = Object.fromEntries(new FormData(e.target));
   try {
     await api('/api/cuves' + (enModif ? '/' + encodeURIComponent(enModif) : ''), { method: enModif ? 'PUT' : 'POST', body: JSON.stringify(o) });
-    $('dlg').close(); charger();
+    $('dlg').close(); charger(); chargerClients();
   } catch (err) { $('errCuve').textContent = err.message; }
 };
 async function supprimer(c) {
@@ -332,9 +336,48 @@ async function supprimer(c) {
   if (nom == null) return;
   try {
     await api('/api/cuves/' + encodeURIComponent(c.id), { method: 'DELETE', body: JSON.stringify({ nom: nom.trim() }) });
-    ouverte = detail = null; charger();
+    ouverte = detail = null; charger(); chargerClients();
   } catch (e) { if (e.message !== '401') alert(e.message); }
 }
+
+// ---------- Clients ----------
+async function chargerClients() {
+  const liste = await api('/api/clients');
+  $('clients').hidden = false;
+  const vide = el('option', null, 'Aucun (toi seul)'); vide.value = '';
+  $('choixClient').replaceChildren(vide, ...liste.map(x => { const o = el('option', null, x.nom); o.value = x.id; return o; }));
+  // Un code affiché reste visible tant qu'on ne recharge pas la page : il n'est montré qu'une fois.
+  const codes = new Map([...$('listeClients').children].map(li => [li.dataset.id, li.querySelector('.cle')]));
+  $('listeClients').replaceChildren(...liste.map(x => {
+    const li = el('li'), t = el('span'), code = el('button', null, 'Nouveau code'), sup = el('button', 'danger', 'Supprimer');
+    li.dataset.id = x.id;
+    t.append(el('strong', null, x.nom), ' ' + (x.cuves ? x.cuves + (x.cuves > 1 ? ' cuves' : ' cuve') : 'aucune cuve'));
+    const action = f => async () => { $('errClient').textContent = ''; try { await f(); } catch (e) { if (e.message !== '401') $('errClient').textContent = e.message; } };
+    code.onclick = action(async () => {
+      if (!confirm(`L'ancien code de « ${x.nom} » ne marchera plus et il sera déconnecté. Continuer ?`)) return;
+      montrerCode(x.id, (await api(`/api/clients/${x.id}/code`, { method: 'POST' })).code);
+    });
+    sup.onclick = action(async () => {
+      if (!confirm(`Supprimer l'accès de « ${x.nom} » ? Ses cuves et leur historique restent, mais il ne pourra plus les voir.`)) return;
+      await api('/api/clients/' + x.id, { method: 'DELETE' }); await chargerClients(); charger();
+    });
+    li.append(t, code, sup);
+    if (codes.get(x.id)) li.append(codes.get(x.id));
+    return li;
+  }));
+}
+function montrerCode(id, code) {
+  const li = [...$('listeClients').children].find(x => x.dataset.id === id);
+  li.querySelector('.cle')?.remove();
+  li.append(el('p', 'cle', 'Code à donner au client (affiché une seule fois) : ' + code));
+}
+$('fClient').onsubmit = async e => {
+  e.preventDefault(); $('errClient').textContent = '';
+  try {
+    const { id, code } = await api('/api/clients', { method: 'POST', body: JSON.stringify({ nom: $('nomClient').value }) });
+    $('nomClient').value = ''; await chargerClients(); montrerCode(id, code);
+  } catch (err) { if (err.message !== '401') $('errClient').textContent = err.message; }
+};
 
 // ---------- Alertes sur téléphone (Telegram) ----------
 function afficherTel(configure, n) {

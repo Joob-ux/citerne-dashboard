@@ -66,7 +66,13 @@ dialog form{display:grid;gap:10px}label{font-size:14px;display:grid;gap:3px}
 @media(prefers-reduced-motion:reduce){.liquide{transition:none}}
 .actions,#telActions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
 .danger{color:var(--rouge)}
-#tel{padding:20px max(16px,4vw) 40px;border-top:1px solid var(--trait)}#tel p{margin:0;color:var(--gris)}#tel h2{margin-bottom:4px}
+#tel,#clients{padding:20px max(16px,4vw) 40px;border-top:1px solid var(--trait)}#tel>p,#clients>p{margin:0;color:var(--gris)}#tel h2,#clients h2{margin-bottom:4px}
+#tel .err,#clients .err{color:var(--rouge)}
 #tel a{color:var(--bleu);font-weight:600}
 .cuve:has(.detail){grid-column:1/-1}
 @media(min-width:900px){.cuve:has(.detail) .resume{max-width:480px}}
+.client{grid-column:1/-1;font-size:14px;color:var(--gris)}.client:empty{display:none}
+#listeClients{list-style:none;margin:8px 0;padding:0}
+#listeClients li{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--trait)}
+#listeClients li>span{flex:1 1 180px}#listeClients .cle{flex-basis:100%;margin:0;font-size:16px}
+#fClient{display:flex;gap:8px;max-width:420px}
