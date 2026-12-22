@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const fmt = n => n == null ? '–' : Math.round(n).toLocaleString('fr-FR');
 let role = null, ouverte = null;
+let detail = null;   // bloc courbe + clé de la cuve ouverte, gardé d'un rafraîchissement à l'autre
 
 async function api(url, opt = {}) {
   const r = await fetch(url, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...opt });
@@ -31,8 +32,15 @@ function carte(c) {
     c.capteur === 'jamais' ? (c.a_cle ? 'en attente du capteur' : 'capteur pas encore relié') :
     (c.capteur === 'en_ligne' ? 'capteur OK · ' : 'capteur muet · ') + depuis(c.age_s)));
   d.append(h, j, v, e);
-  if (ouverte === c.id) {
-    const cv = el('canvas'); d.append(cv); courbe(c.id, cv);
+  if (ouverte === c.id) d.append(blocDetail(c));
+  d.onclick = () => { ouverte = ouverte === c.id ? null : c.id; detail = null; charger(); };
+  return d;
+}
+
+function blocDetail(c) {
+  if (!detail || detail.id !== c.id) {
+    const n = el('div'), cv = el('canvas'); n.append(cv);
+    detail = { id: c.id, n, cv, t: 0 };
     if (role === 'admin') {
       const b = el('button', null, c.a_cle ? 'Nouvelle clé capteur' : 'Créer la clé capteur');
       b.onclick = async ev => {
@@ -42,11 +50,14 @@ function carte(c) {
         const p = el('div', 'cle', 'Clé à copier dans le sketch (affichée une seule fois) : ' + cle);
         b.replaceWith(p);
       };
-      const w = el('div'); w.style.marginTop = '8px'; w.append(b); d.append(w);
+      const w = el('div'); w.style.marginTop = '8px'; w.append(b); n.append(w);
     }
   }
-  d.onclick = () => { ouverte = ouverte === c.id ? null : c.id; charger(); };
-  return d;
+  if (Date.now() - detail.t > 60000) {   // la courbe est une moyenne par 5 min : 1 fois/min suffit
+    detail.t = Date.now();
+    courbe(c.id, detail.cv).catch(e => { if (e.message !== '401') console.error(e); });
+  }
+  return detail.n;
 }
 
 async function courbe(id, cv) {
@@ -74,7 +85,7 @@ async function charger() {
 }
 
 function afficherLogin() {
-  role = null; $('login').hidden = false; $('liste').replaceChildren();
+  role = null; ouverte = detail = null; $('login').hidden = false; $('liste').replaceChildren();
   $('bAjout').hidden = $('bSortie').hidden = true;
 }
 
@@ -100,4 +111,13 @@ $('fCuve').onsubmit = async e => {
 };
 
 demarrer();
-setInterval(() => { if (role && !ouverte) charger(); }, 30000);
+
+// Rafraîchissement toutes les 5 s, cuve ouverte ou non ; en pause si l'onglet est caché.
+let enCours = false;
+async function rafraichir() {
+  if (!role || document.hidden || enCours) return;
+  enCours = true;
+  try { await charger(); } finally { enCours = false; }
+}
+setInterval(rafraichir, 5000);
+document.addEventListener('visibilitychange', rafraichir);
