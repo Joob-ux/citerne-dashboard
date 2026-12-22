@@ -23,6 +23,7 @@ toutes les 30 min (et à l'arrêt), pour laisser la base dormir. Conséquences :
 
 ## Mesures écartées
 - `422` : distance plus grande que la cuve. `202` : mesure instable, ou grand saut pas encore confirmé (3 mesures de suite).
+- `{"echo": false}` : la carte est allumée mais le capteur ne voit rien ; la page le signale au lieu d'afficher « capteur muet ».
 - Moins de 23 cm : mesure gardée, mais le capteur est signalé « à vérifier » (zone aveugle de l'AJ-SR04M).
 
 ## Alertes Telegram

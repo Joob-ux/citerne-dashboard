@@ -293,7 +293,7 @@ const etatCuve = (c, e) => {
 };
 
 // ---------- Réception des mesures (capteurs) ----------
-// Authorization: Bearer <clé>   Corps : {"distance_mm": 1234.5, "temp_c": 31.2, "ecart_mm": 1.1}
+// Authorization: Bearer <clé>   Corps : {"distance_mm": 1234.5, "temp_c": 31.2, "ecart_mm": 1.1}   ou {"echo": false} si le capteur ne voit rien
 app.post('/api/v1/mesures', (req, res) => {
   const m = /^Bearer ([A-Za-z0-9_-]{20,100})$/.exec(req.get('authorization') || '');
   if (!m) return res.status(401).json({ error: 'clé manquante' });
@@ -302,6 +302,11 @@ app.post('/api/v1/mesures', (req, res) => {
   if (!c) return res.status(401).json({ error: 'clé invalide' });
   if (!limiteIngest(c.id)) return res.status(429).json({ error: 'trop de mesures' });
   const b = req.body || {};
+  if (b.echo === false) {   // carte allumée, mais le capteur ne voit pas la surface : rien à enregistrer
+    const e = etats.get(c.id), t = Date.now();
+    e.vu = t; e.anomalie = { type: 'sans_echo', depuis: e.anomalie ? e.anomalie.depuis : t };
+    return res.status(202).json({ ok: false, ecartee: 'sans_echo' });
+  }
   if (!num(b.distance_mm, 0, 20000)) return res.status(400).json({ error: 'distance_mm invalide (0 à 20 000)' });
   if (b.temp_c != null && !num(b.temp_c, -40, 100)) return res.status(400).json({ error: 'temp_c invalide' });
   if (b.ecart_mm != null && !num(b.ecart_mm, 0, 5000)) return res.status(400).json({ error: 'ecart_mm invalide' });

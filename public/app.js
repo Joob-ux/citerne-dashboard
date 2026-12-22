@@ -63,7 +63,7 @@ function majCarte(k, c) {
   k.t.vol.textContent = c.volume_l == null ? 'Pas encore de mesure' : fmt(c.volume_l) + ' L' + (c.capacite_l ? ' sur ' + fmt(c.capacite_l) + ' L' : '');
   k.t.badge.textContent = c.alerte_bas ? 'Niveau bas' : muet ? 'Dernière valeur connue' : aVerifier(c) ? 'À vérifier' : '';
   k.t.etat.textContent = c.capteur === 'jamais' ? (c.a_cle ? 'En attente du capteur' : 'Capteur pas encore relié')
-    : (muet ? 'Capteur muet, dernière mesure ' : 'Capteur OK, ') + depuis(c.age_s);
+    : (muet ? 'Capteur muet, dernière mesure ' : c.anomalie === 'sans_echo' ? 'Carte allumée, pas d\'écho, ' : 'Capteur OK, ') + depuis(c.age_s);
   k.remplir(c.pct);
   k.b.setAttribute('aria-expanded', est);
   if (est) { const bloc = blocDetail(c); if (bloc.parentNode !== k.n) { k.n.querySelector('.detail')?.remove(); k.n.append(bloc); } }
@@ -112,6 +112,7 @@ function afficherAlertes(liste) {
   document.title = (liste.length ? `(${liste.length}) ` : '') + 'Cuves';
 }
 const ANOMALIES = {
+  sans_echo: 'La carte est allumée, mais le capteur ne voit pas le liquide. Vérifie qu\'il est droit, propre et bien branché.',
   zone_aveugle: 'Le capteur est trop près du liquide ou bloqué. Remonte-le à 25 cm au moins au-dessus du niveau maximum.',
   hors_cuve: 'La distance mesurée est plus grande que la cuve. Vérifie la hauteur du capteur dans les réglages.',
   instable: 'Les mesures sont instables. Vérifie que le capteur est droit et loin des parois.',

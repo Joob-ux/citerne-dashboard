@@ -3,8 +3,8 @@
 // Le serveur calcule hauteur, litres et % selon la forme de la cuve (reglee dans l'appli).
 // Meme code pour toutes les cuves : seule la CLE change.
 //
-// Cablage AJ-SR04M : VCC -> 5V (VIN), GND -> GND, TRIG -> GPIO 5,
-//   ECHO -> GPIO 18 via un PONT DIVISEUR (1 kOhm en serie + 2 kOhm vers GND) :
+// Cablage AJ-SR04M : VCC -> 5V (VIN), GND -> GND, TRIG -> GPIO 2 (D2),
+//   ECHO -> GPIO 4 (D4) via un PONT DIVISEUR (1 kOhm en serie + 2 kOhm vers GND) :
 //   l'ECHO sort en 5 V, l'ESP32 n'accepte que 3,3 V.
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -15,11 +15,12 @@ const char* WIFI_SSID   = "MON_WIFI";
 const char* WIFI_MDP    = "MOT_DE_PASSE_WIFI";
 const char* API_URL     = "https://citerne-dashboard.onrender.com/api/v1/mesures";
 const char* CLE_CAPTEUR = "COLLER_LA_CLE_ICI";   // generee dans l'appli (toucher la cuve > Creer la cle capteur)
-const unsigned long PERIODE_ENVOI = 60000UL;     // 1 envoi / minute
+const unsigned long PERIODE_ENVOI = 60000UL;     // 1 envoi / minute (5000UL pour les essais)
+const unsigned long PERIODE_RAPIDE = 5000UL;     // apres un grand saut : le serveur attend 3 mesures d'accord
 
 // ================= CAPTEUR =================
-const int TRIG_PIN = 5;
-const int ECHO_PIN = 18;
+const int TRIG_PIN = 2;
+const int ECHO_PIN = 4;
 const float TEMP_C = 28.0;   // temperature de l'air dans la cuve (vitesse du son)
 const int NB_MES = 15;       // mesures par envoi (on garde la mediane)
 
@@ -102,6 +103,7 @@ const char* CA_RACINES =
 "-----END CERTIFICATE-----\n";
 
 unsigned long dernierEnvoi = 0;
+unsigned long attente = PERIODE_ENVOI;
 
 float mesureDistance() {   // en m, -1 si pas d'echo
   digitalWrite(TRIG_PIN, LOW);  delayMicroseconds(2);
@@ -122,47 +124,74 @@ float mesureMediane(float &ecart) {
   return t[n / 2];
 }
 
+int raisonDeco = 0;
+void onWifi(WiFiEvent_t e, WiFiEventInfo_t i) {
+  if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) raisonDeco = i.wifi_sta_disconnected.reason;
+}
+
+// Meme methode que le test WiFi qui a marche : on repart de zero a chaque essai.
 void connecterWifi() {
   if (WiFi.status() == WL_CONNECTED) return;
   Serial.print("WiFi...");
-  WiFi.mode(WIFI_STA);
+  
+  WiFi.disconnect(true);
+  delay(300);
+  raisonDeco = 0;
   WiFi.begin(WIFI_SSID, WIFI_MDP);
-  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) { delay(500); Serial.print("."); }
-  Serial.println(WiFi.status() == WL_CONNECTED ? " OK " + WiFi.localIP().toString() : " echec");
+  for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) { delay(500); Serial.print("."); }
+  if (WiFi.status() == WL_CONNECTED) Serial.println(" OK " + WiFi.localIP().toString());
+  else Serial.printf(" echec, raison %d\n", raisonDeco);
 }
 
-bool envoyer(float dMm, float ecartMm) {
+// Envoie le JSON au serveur ; renvoie le code HTTP (0 = pas de reseau) et la reponse.
+int poster(const String& json, String& reponse) {
   connecterWifi();
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED) return 0;
   WiFiClientSecure client;
   client.setCACert(CA_RACINES);
   HTTPClient http;
   http.setTimeout(60000);                 // Render gratuit : reveil lent
-  if (!http.begin(client, API_URL)) return false;
+  if (!http.begin(client, API_URL)) return 0;
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + CLE_CAPTEUR);
-  String json = "{\"distance_mm\":" + String(dMm, 1) + ",\"ecart_mm\":" + String(ecartMm, 1) +
-                ",\"temp_c\":" + String(TEMP_C, 1) + "}";
   int code = http.POST(json);
-  Serial.printf("Envoi -> HTTP %d\n", code);   // 201 = OK, 401 = mauvaise cle, 422 = distance hors cuve
-  if (code != 201) Serial.println(http.getString());
+  // 201 = enregistree, 202 = recue mais pas enregistree, 401 = mauvaise cle, 422 = distance hors cuve
+  Serial.printf("Envoi -> HTTP %d\n", code);
+  reponse = code > 0 ? http.getString() : String();
+  if (code != 201) Serial.println(reponse);
   http.end();
-  return code == 201;
+  return code;
 }
 
 void setup() {
   Serial.begin(115200);
+  delay(1000);
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.onEvent(onWifi);
   connecterWifi();
 }
 
 void loop() {
-  if (dernierEnvoi != 0 && millis() - dernierEnvoi < PERIODE_ENVOI) { delay(200); return; }
-  float ecart = 0;
-  float d = mesureMediane(ecart);
-  if (d < 0) { Serial.println("Pas d'echo / hors portee"); delay(2000); return; }
-  Serial.printf("d = %.1f mm\n", d * 1000.0);
-  envoyer(d * 1000.0, ecart * 1000.0);
-  dernierEnvoi = millis();
+  if (dernierEnvoi != 0 && millis() - dernierEnvoi < attente) { delay(200); return; }
+  unsigned long debut = millis();   // la periode compte depuis le debut de la mesure
+  float ecart = 0, d = -1;
+  for (int essai = 0; essai < 3 && d < 0; essai++) {
+    if (essai) delay(1000);
+    d = mesureMediane(ecart);
+  }
+  String json, reponse;
+  if (d < 0) {   // la carte previent quand meme : allumee, mais le capteur ne voit rien
+    Serial.println("Pas d'echo / hors portee");
+    json = "{\"echo\":false}";
+  } else {
+    Serial.printf("d = %.1f mm\n", d * 1000.0);
+    json = "{\"distance_mm\":" + String(d * 1000.0, 1) + ",\"ecart_mm\":" + String(ecart * 1000.0, 1) +
+           ",\"temp_c\":" + String(TEMP_C, 1) + "}";
+  }
+  int code = poster(json, reponse);
+  attente = (code == 202 && reponse.indexOf("\"saut\"") >= 0) ? PERIODE_RAPIDE : PERIODE_ENVOI;
+  dernierEnvoi = debut;
 }

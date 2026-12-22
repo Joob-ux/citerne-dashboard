@@ -14,6 +14,7 @@ async function telegram(methode, corps = {}) {
 }
 
 const RAISONS = {
+  sans_echo: 'la carte est allumée mais le capteur ne voit pas le liquide',
   zone_aveugle: 'le capteur est trop près du liquide ou bloqué (moins de 23 cm)',
   hors_cuve: 'la distance mesurée est plus grande que la cuve',
   instable: 'les mesures sont instables',
