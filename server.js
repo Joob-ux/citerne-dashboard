@@ -161,6 +161,10 @@ const enAlerte = new Map();     // id -> Set des types déjà signalés
 const telephones = new Set();
 let tampon = [], enVol = [], version = 0, dernierCompactage = 0, ecriture = null;
 const cacheSeries = new Map();
+// Lors d'une mise à jour, l'ancien serveur sauve ses mesures APRÈS le démarrage du nouveau :
+// pendant 5 min on relit donc la base, et on n'envoie aucune alerte.
+const DEMARRAGE_MS = 5 * 60e3;
+let demarre = 0;
 
 async function charger() {
   const { rows } = await pool.query(`SELECT c.*, m.ts, m.distance_mm FROM cuves c
@@ -174,6 +178,19 @@ async function charger() {
   }
   for (const a of (await pool.query('SELECT cuve_id, type FROM alertes')).rows) enAlerte.get(a.cuve_id)?.add(a.type);
   for (const t of (await pool.query('SELECT chat_id FROM telephones')).rows) telephones.add(t.chat_id);
+  demarre = Date.now();
+}
+
+async function rattraper() {
+  const { rows } = await pool.query(`SELECT c.id, m.ts, m.distance_mm FROM cuves c
+    CROSS JOIN LATERAL (SELECT ts, distance_mm FROM mesures WHERE cuve_id = c.id ORDER BY ts DESC LIMIT 1) m`);
+  for (const { id, ts, distance_mm } of rows) {
+    const c = cuves.get(id), e = etats.get(id), t = new Date(ts).getTime();
+    if (!c || (e.dernier && e.dernier.ts >= t)) continue;
+    e.dernier = { ts: t, distance_mm, ...calcul(c, distance_mm) };
+    e.vu = Math.max(e.vu || 0, t);
+  }
+  version++; cacheSeries.clear();
 }
 
 // Une seule écriture à la fois ; en cas d'échec les mesures restent en mémoire pour l'essai suivant.
@@ -240,7 +257,8 @@ async function tour() {   // toutes les minutes
     if (tampon.length && (Date.now() - tampon[0].ts > PAQUET_MS || Date.now() - tampon[tampon.length - 1].ts > 3 * 60e3)) {
       await ecrire().catch(e => console.error('Écriture des mesures', e.message));
     }
-    await surveiller();
+    if (Date.now() - demarre < DEMARRAGE_MS) await rattraper();
+    else await surveiller();
   } catch (e) { console.error('Surveillance', e.message); } finally { tourEnCours = false; }
 }
 
