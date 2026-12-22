@@ -12,8 +12,22 @@ Le capteur envoie seulement la **distance** ; le serveur calcule hauteur, volume
 | `ADMIN_PASSWORD` | mot de passe admin (≥ 10 car.) ; sans lui la connexion reste fermée |
 | `SESSION_SECRET` | secret de session (≥ 32 car. aléatoires) |
 | `VIEW_PASSWORD` | optionnel : accès lecture seule (client) |
+| `TELEGRAM_BOT_TOKEN` | optionnel : jeton du robot Telegram pour les alertes sur téléphone |
 
-Les tables `cuves` et `mesures` sont créées au démarrage.
+Les tables sont créées au démarrage.
+
+## Base gratuite
+Neon gratuit : 100 CU-h par mois, soit environ 400 h d'activité. Le serveur garde donc les mesures en mémoire et les écrit
+toutes les 30 min (et à l'arrêt), pour laisser la base dormir. Conséquences : un seul exemplaire du serveur, et jusqu'à
+30 min de mesures perdues en cas de plantage brutal. Après 7 jours, le détail est remplacé par une moyenne par heure.
+
+## Mesures écartées
+- `422` : distance plus grande que la cuve. `202` : mesure instable, ou grand saut pas encore confirmé (3 mesures de suite).
+- Moins de 23 cm : mesure gardée, mais le capteur est signalé « à vérifier » (zone aveugle de l'AJ-SR04M).
+
+## Alertes Telegram
+1. Dans Telegram, écrire à `@BotFather` : `/newbot`, puis copier le jeton dans Render (`TELEGRAM_BOT_TOKEN`).
+2. Dans l'appli, en bas : « Relier un téléphone », appuyer sur Démarrer dans Telegram, puis « C'est fait ».
 
 ## Capteur
 1. Dans l'appli, toucher la cuve → « Créer la clé capteur » (affichée une seule fois).

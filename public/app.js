@@ -61,7 +61,7 @@ function majCarte(k, c) {
   k.t.nom.textContent = c.nom;
   k.t.pct.textContent = c.pct == null ? '–' : Math.round(c.pct) + ' %';
   k.t.vol.textContent = c.volume_l == null ? 'Pas encore de mesure' : fmt(c.volume_l) + ' L' + (c.capacite_l ? ' sur ' + fmt(c.capacite_l) + ' L' : '');
-  k.t.badge.textContent = c.alerte_bas ? 'Niveau bas' : muet ? 'Dernière valeur connue' : '';
+  k.t.badge.textContent = c.alerte_bas ? 'Niveau bas' : muet ? 'Dernière valeur connue' : aVerifier(c) ? 'À vérifier' : '';
   k.t.etat.textContent = c.capteur === 'jamais' ? (c.a_cle ? 'En attente du capteur' : 'Capteur pas encore relié')
     : (muet ? 'Capteur muet, dernière mesure ' : 'Capteur OK, ') + depuis(c.age_s);
   k.remplir(c.pct);
@@ -111,10 +111,19 @@ function afficherAlertes(liste) {
   }));
   document.title = (liste.length ? `(${liste.length}) ` : '') + 'Cuves';
 }
+const ANOMALIES = {
+  zone_aveugle: 'Le capteur est trop près du liquide ou bloqué. Remonte-le à 25 cm au moins au-dessus du niveau maximum.',
+  hors_cuve: 'La distance mesurée est plus grande que la cuve. Vérifie la hauteur du capteur dans les réglages.',
+  instable: 'Les mesures sont instables. Vérifie que le capteur est droit et loin des parois.',
+  saut: 'Les mesures sautent sans arrêt. Vérifie la fixation et le câble du capteur.',
+};
+// Un saut isolé est normal (attente de confirmation) : on ne prévient que si ça dure.
+const aVerifier = c => c.capteur === 'en_ligne' && c.anomalie && (c.anomalie === 'zone_aveugle' || c.anomalie_s > 60);
 function alertesDe(cuves) {
   const bas = cuves.filter(c => c.alerte_bas).map(c => ({ id: c.id, type: 'grave', titre: 'Niveau bas : ' + c.nom, texte: `${Math.round(c.pct)} %, ${fmt(c.volume_l)} L` }));
   const muets = cuves.filter(c => c.capteur === 'hors_ligne').map(c => ({ id: c.id, type: 'attention', titre: 'Capteur muet : ' + c.nom, texte: 'Dernière mesure ' + depuis(c.age_s) }));
-  return [...bas, ...muets];
+  const verif = cuves.filter(aVerifier).map(c => ({ id: c.id, type: 'attention', titre: 'Capteur à vérifier : ' + c.nom, texte: ANOMALIES[c.anomalie] }));
+  return [...bas, ...muets, ...verif];
 }
 
 function blocDetail(c) {
@@ -130,7 +139,10 @@ function blocDetail(c) {
         const p = el('div', 'cle', 'Clé à copier dans le sketch (affichée une seule fois) : ' + cle);
         b.replaceWith(p);
       };
-      const w = el('div'); w.style.marginTop = '8px'; w.append(b); n.append(w);
+      const mod = el('button', null, 'Modifier'), sup = el('button', 'danger', 'Supprimer');
+      mod.onclick = () => ouvrirForm(c.id);
+      sup.onclick = () => supprimer(c);
+      const w = el('div', 'actions'); w.append(mod, b, sup); n.append(w);
     }
   }
   if (Date.now() - detail.t > 60000) {   // la courbe est une moyenne par 5 min : 1 fois/min suffit
@@ -172,12 +184,15 @@ async function charger() {
 
 function afficherLogin() {
   role = null; ouverte = detail = null; $('login').hidden = false; $('liste').replaceChildren(); cartes.clear();
-  $('resume').hidden = true; afficherAlertes([]);
+  $('resume').hidden = $('tel').hidden = true; afficherAlertes([]);
   $('bAjout').hidden = $('bSortie').hidden = true;
 }
 
 async function demarrer() {
-  try { ({ role } = await api('/api/moi')); } catch { return; }
+  let moi;
+  try { moi = await api('/api/moi'); } catch { return; }
+  role = moi.role;
+  if (role === 'admin') afficherTel(moi.telegram, moi.telephones);
   $('login').hidden = true; $('bSortie').hidden = false; $('bAjout').hidden = role !== 'admin';
   charger();
 }
@@ -188,14 +203,68 @@ $('login').onsubmit = async e => {
   catch (err) { if (err.message !== '401') $('errLogin').textContent = err.message; else { $('errLogin').textContent = 'Mot de passe incorrect'; $('login').hidden = false; } }
 };
 $('bSortie').onclick = async () => { await api('/api/logout', { method: 'POST' }); afficherLogin(); };
-$('bAjout').onclick = () => { $('errCuve').textContent = ''; $('dlg').showModal(); };
+
+// ---------- Créer, modifier, supprimer ----------
+let enModif = null;   // id de la cuve en cours de modification, null = création
+async function ouvrirForm(id = null) {
+  const f = $('fCuve').elements;
+  $('fCuve').reset(); $('errCuve').textContent = ''; enModif = id;
+  const table = f.forme.querySelector('[value=table]');
+  table.hidden = table.disabled = true;
+  if (id) {
+    let c;
+    try { c = await api('/api/cuves/' + encodeURIComponent(id)); } catch (e) { if (e.message !== '401') alert(e.message); return; }
+    if (c.forme === 'table') table.hidden = table.disabled = false;
+    for (const e of f) if (e.name && e.name in c) e.value = c[e.name] ?? '';
+  }
+  f.id.disabled = !!id;
+  $('titreCuve').textContent = id ? 'Modifier la cuve' : 'Nouvelle cuve';
+  $('bOk').textContent = id ? 'Enregistrer' : 'Créer';
+  $('dlg').showModal();
+}
+$('bAjout').onclick = () => ouvrirForm();
 $('fCuve').onsubmit = async e => {
   if (e.submitter && e.submitter.value === 'annuler') return;
   e.preventDefault();
   const o = Object.fromEntries(new FormData(e.target));
-  try { await api('/api/cuves', { method: 'POST', body: JSON.stringify(o) }); $('dlg').close(); e.target.reset(); charger(); }
-  catch (err) { $('errCuve').textContent = err.message; }
+  try {
+    await api('/api/cuves' + (enModif ? '/' + encodeURIComponent(enModif) : ''), { method: enModif ? 'PUT' : 'POST', body: JSON.stringify(o) });
+    $('dlg').close(); charger();
+  } catch (err) { $('errCuve').textContent = err.message; }
 };
+async function supprimer(c) {
+  const nom = prompt(`Supprimer « ${c.nom} » et tout son historique ? C'est définitif.\nPour confirmer, écris le nom de la cuve :`);
+  if (nom == null) return;
+  try {
+    await api('/api/cuves/' + encodeURIComponent(c.id), { method: 'DELETE', body: JSON.stringify({ nom: nom.trim() }) });
+    ouverte = detail = null; charger();
+  } catch (e) { if (e.message !== '401') alert(e.message); }
+}
+
+// ---------- Alertes sur téléphone (Telegram) ----------
+function afficherTel(configure, n) {
+  $('tel').hidden = false; $('errTel').textContent = '';
+  $('telEtat').textContent = !configure ? 'Pas encore activées : ajoute TELEGRAM_BOT_TOKEN dans Render (voir le README).'
+    : n ? `${n} téléphone${n > 1 ? 's reçoivent' : ' reçoit'} les alertes (niveau bas, capteur muet ou à vérifier).` : 'Aucun téléphone relié.';
+  const action = (texte, f) => {
+    const b = el('button', null, texte);
+    b.onclick = async () => {
+      b.disabled = true; $('errTel').textContent = '';
+      try { await f(); } catch (e) { if (e.message !== '401') $('errTel').textContent = e.message; } finally { b.disabled = false; }
+    };
+    return b;
+  };
+  const post = u => api('/api/telegram/' + u, { method: 'POST' });
+  const boutons = !configure ? [] : [action('Relier un téléphone', async () => {
+    const { lien } = await post('relier');
+    const a = el('a', null, 'Ouvrir Telegram et appuyer sur Démarrer'); a.href = lien; a.target = '_blank'; a.rel = 'noopener';
+    $('telActions').replaceChildren(a, action('C\'est fait', async () => { const r = await post('verifier'); afficherTel(true, r.telephones); }));
+  })];
+  if (configure && n) boutons.push(
+    action('Envoyer un test', async () => { const r = await post('test'); $('errTel').textContent = `Test envoyé (${r.recu}).`; }),
+    action('Tout délier', async () => { if (confirm('Plus aucun téléphone ne recevra les alertes. Continuer ?')) { await post('delier'); afficherTel(true, 0); } }));
+  $('telActions').replaceChildren(...boutons);
+}
 
 demarrer();
 

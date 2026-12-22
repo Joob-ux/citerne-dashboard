@@ -3,6 +3,8 @@ const express = require('express');
 const crypto = require('crypto');
 const { Pool } = require('pg');
 const { calcul } = require('./volume');
+const { verifier } = require('./filtre');
+const { telegram, conditions, RETOUR, actif: TELEGRAM } = require('./alertes');
 
 const PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
@@ -22,6 +24,7 @@ const pool = new Pool({
   ssl: process.env.PGSSL === 'false' ? false : { rejectUnauthorized: process.env.PGSSL !== 'noverify' },
   max: 5,
 });
+pool.on('error', e => console.error('Connexion base perdue', e.message));   // la base se met en veille : normal
 
 const app = express();
 app.set('trust proxy', 1);
@@ -106,7 +109,7 @@ app.post('/api/logout', (req, res) => {
   res.set('Set-Cookie', 'sess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
   res.json({ ok: true });
 });
-app.get('/api/moi', auth('lecture'), (req, res) => res.json({ role: req.session.role }));
+app.get('/api/moi', auth('lecture'), (req, res) => res.json({ role: req.session.role, telegram: TELEGRAM, telephones: telephones.size }));
 
 // ---------- Base ----------
 async function init() {
@@ -132,12 +135,112 @@ async function init() {
       distance_mm REAL NOT NULL, hauteur_mm REAL NOT NULL, volume_l REAL NOT NULL, pct REAL NOT NULL,
       temp_c REAL, ecart_mm REAL
     );
-    CREATE INDEX IF NOT EXISTS mesures_cuve_ts ON mesures (cuve_id, ts DESC);`);
+    CREATE INDEX IF NOT EXISTS mesures_cuve_ts ON mesures (cuve_id, ts DESC);
+    ALTER TABLE mesures ADD COLUMN IF NOT EXISTS moyenne_h BOOLEAN NOT NULL DEFAULT false;
+    CREATE TABLE IF NOT EXISTS alertes (
+      cuve_id TEXT NOT NULL REFERENCES cuves(id) ON DELETE CASCADE, type TEXT NOT NULL,
+      depuis TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (cuve_id, type)
+    );
+    CREATE TABLE IF NOT EXISTS telephones (chat_id TEXT PRIMARY KEY, ajoute_le TIMESTAMPTZ NOT NULL DEFAULT now());`);
   const { rowCount } = await pool.query('SELECT 1 FROM cuves LIMIT 1');
   if (!rowCount) { // cuve de départ (clé à générer depuis l'appli)
     await pool.query(`INSERT INTO cuves (id, nom, forme, diametre_mm, longueur_mm, hauteur_capteur_mm, capacite_l)
       VALUES ('citerne-40000', 'Citerne eau 40 000 L', 'cyl_horizontal', 2500, 9000, 2260, 40000)`);
   }
+  await charger();
+}
+
+// ---------- État en mémoire ----------
+// La base gratuite a un nombre d'heures limité et ne dort que si on la laisse tranquille. Le serveur
+// garde donc tout en mémoire et écrit les mesures par paquets (il doit tourner en un seul exemplaire).
+const PAQUET_MS = 30 * 60e3, DETAIL = '7 days', TAMPON_MAX = 50000;
+const cuves = new Map();        // id -> ligne de la table cuves
+const etats = new Map();        // id -> { dernier, vu, anomalie, candidat }
+const enAlerte = new Map();     // id -> Set des types déjà signalés
+const telephones = new Set();
+let tampon = [], enVol = [], version = 0, dernierCompactage = 0, ecriture = null;
+const cacheSeries = new Map();
+
+async function charger() {
+  const { rows } = await pool.query(`SELECT c.*, m.ts, m.distance_mm FROM cuves c
+    LEFT JOIN LATERAL (SELECT ts, distance_mm FROM mesures WHERE cuve_id = c.id ORDER BY ts DESC LIMIT 1) m ON true`);
+  cuves.clear(); etats.clear(); enAlerte.clear(); telephones.clear();
+  for (const { ts, distance_mm, ...c } of rows) {
+    cuves.set(c.id, c);
+    const t = ts && new Date(ts).getTime();
+    etats.set(c.id, { dernier: t ? { ts: t, distance_mm, ...calcul(c, distance_mm) } : null, vu: t || null, anomalie: null, candidat: null });
+    enAlerte.set(c.id, new Set());
+  }
+  for (const a of (await pool.query('SELECT cuve_id, type FROM alertes')).rows) enAlerte.get(a.cuve_id)?.add(a.type);
+  for (const t of (await pool.query('SELECT chat_id FROM telephones')).rows) telephones.add(t.chat_id);
+}
+
+// Une seule écriture à la fois ; en cas d'échec les mesures restent en mémoire pour l'essai suivant.
+function ecrire() {
+  return ecriture ||= (async () => {
+    if (!tampon.length) return;
+    enVol = tampon; tampon = [];
+    const col = k => enVol.map(m => m[k]);
+    try {
+      await pool.query(`INSERT INTO mesures (cuve_id, ts, distance_mm, hauteur_mm, volume_l, pct, temp_c, ecart_mm)
+        SELECT x.* FROM unnest($1::text[], $2::timestamptz[], $3::real[], $4::real[], $5::real[], $6::real[], $7::real[], $8::real[])
+          AS x(cuve_id, ts, distance_mm, hauteur_mm, volume_l, pct, temp_c, ecart_mm)
+        WHERE EXISTS (SELECT 1 FROM cuves c WHERE c.id = x.cuve_id)`,
+        [col('cuve_id'), enVol.map(m => new Date(m.ts).toISOString()), ...['distance_mm', 'hauteur_mm', 'volume_l', 'pct', 'temp_c', 'ecart_mm'].map(col)]);
+    } catch (e) { tampon = enVol.concat(tampon).slice(-TAMPON_MAX); throw e; }
+    finally { enVol = []; version++; cacheSeries.clear(); }
+    if (Date.now() - dernierCompactage > 864e5) await compacter();   // la base est déjà réveillée
+  })().finally(() => { ecriture = null; });
+}
+
+// Après 7 jours : une moyenne par heure à la place du détail (en une seule requête, donc tout ou rien).
+async function compacter() {
+  await pool.query(`WITH vieux AS (
+      DELETE FROM mesures m WHERE NOT moyenne_h AND ts < date_trunc('hour', now() - $1::interval)
+        AND ts < (SELECT max(ts) FROM mesures d WHERE d.cuve_id = m.cuve_id) RETURNING *)
+    INSERT INTO mesures (cuve_id, ts, distance_mm, hauteur_mm, volume_l, pct, temp_c, ecart_mm, moyenne_h)
+    SELECT cuve_id, date_trunc('hour', ts), avg(distance_mm), avg(hauteur_mm), avg(volume_l), avg(pct), avg(temp_c), avg(ecart_mm), true
+    FROM vieux GROUP BY 1, 2`, [DETAIL]);
+  dernierCompactage = Date.now();
+}
+
+// ---------- Alertes ----------
+async function prevenir(texte) {
+  let recu = 0;
+  for (const id of telephones) {
+    try { await telegram('sendMessage', { chat_id: id, text: texte }); recu++; }
+    catch (e) { console.error('Alerte non envoyée :', e.message); }
+  }
+  return recu;
+}
+async function surveiller() {
+  if (!TELEGRAM || !telephones.size) return;
+  for (const c of [...cuves.values()]) {
+    const actives = enAlerte.get(c.id), voulu = conditions(c, etats.get(c.id), actives, Date.now());
+    for (const type in voulu) {
+      const texte = voulu[type];
+      if (texte && !actives.has(type) && await prevenir(texte)) {
+        actives.add(type);
+        await pool.query('INSERT INTO alertes (cuve_id, type) SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM cuves WHERE id = $1) ON CONFLICT DO NOTHING', [c.id, type]);
+      } else if (texte === false && actives.has(type) && await prevenir(`${RETOUR[type]} : ${c.nom}.`)) {
+        actives.delete(type);
+        await pool.query('DELETE FROM alertes WHERE cuve_id = $1 AND type = $2', [c.id, type]);
+      }
+    }
+  }
+}
+
+let tourEnCours = false;
+async function tour() {   // toutes les minutes
+  if (tourEnCours) return;
+  tourEnCours = true;
+  try {
+    // Paquet prêt, ou plus aucun capteur n'envoie (le serveur gratuit va s'endormir : on sauve avant).
+    if (tampon.length && (Date.now() - tampon[0].ts > PAQUET_MS || Date.now() - tampon[tampon.length - 1].ts > 3 * 60e3)) {
+      await ecrire().catch(e => console.error('Écriture des mesures', e.message));
+    }
+    await surveiller();
+  } catch (e) { console.error('Surveillance', e.message); } finally { tourEnCours = false; }
 }
 
 // ---------- Validation d'une cuve ----------
@@ -172,73 +275,103 @@ function validerCuve(b, nouvelle) {
   c.seuil_bas_pct = b.seuil_bas_pct == null || b.seuil_bas_pct === '' ? 20 : Number(b.seuil_bas_pct);
   if (!num(c.seuil_bas_pct, 0, 100)) return 'seuil bas invalide';
   c.periode_s = b.periode_s == null || b.periode_s === '' ? 60 : Number(b.periode_s);
-  if (!Number.isInteger(c.periode_s) || c.periode_s < 10 || c.periode_s > 86400) return 'période invalide (10 s à 1 jour)';
+  if (!Number.isInteger(c.periode_s) || c.periode_s < 5 || c.periode_s > 86400) return 'période invalide (5 s à 1 jour)';
   return c;
 }
 const COLS = ['nom', 'produit', 'forme', 'diametre_mm', 'longueur_mm', 'largeur_mm', 'hauteur_mm',
   'hauteur_capteur_mm', 'capacite_l', 'table_jauge', 'seuil_bas_pct', 'periode_s'];
 
-const etatCuve = c => {
-  const age = c.ts ? (Date.now() - new Date(c.ts).getTime()) / 1000 : null;
+const etatCuve = (c, e) => {
+  const age = e.vu ? (Date.now() - e.vu) / 1000 : null, d = e.dernier;
   return {
-    capteur: age == null ? 'jamais' : age < 3 * c.periode_s ? 'en_ligne' : 'hors_ligne',
+    capteur: age == null ? 'jamais' : age < Math.max(90, 3 * c.periode_s) ? 'en_ligne' : 'hors_ligne',
     age_s: age == null ? null : Math.round(age),
-    alerte_bas: c.pct != null && c.pct <= c.seuil_bas_pct,
+    anomalie: e.anomalie ? e.anomalie.type : null,
+    anomalie_s: e.anomalie ? Math.round((Date.now() - e.anomalie.depuis) / 1000) : null,
+    alerte_bas: !!d && d.pct <= c.seuil_bas_pct,
   };
 };
 
 // ---------- Réception des mesures (capteurs) ----------
 // Authorization: Bearer <clé>   Corps : {"distance_mm": 1234.5, "temp_c": 31.2, "ecart_mm": 1.1}
-app.post('/api/v1/mesures', async (req, res) => {
+app.post('/api/v1/mesures', (req, res) => {
   const m = /^Bearer ([A-Za-z0-9_-]{20,100})$/.exec(req.get('authorization') || '');
   if (!m) return res.status(401).json({ error: 'clé manquante' });
-  const { rows } = await pool.query('SELECT * FROM cuves WHERE cle_hash = $1', [sha256(m[1])]);
-  const c = rows[0];
+  const empreinte = sha256(m[1]);
+  const c = [...cuves.values()].find(x => x.cle_hash === empreinte);
   if (!c) return res.status(401).json({ error: 'clé invalide' });
   if (!limiteIngest(c.id)) return res.status(429).json({ error: 'trop de mesures' });
   const b = req.body || {};
   if (!num(b.distance_mm, 0, 20000)) return res.status(400).json({ error: 'distance_mm invalide (0 à 20 000)' });
   if (b.temp_c != null && !num(b.temp_c, -40, 100)) return res.status(400).json({ error: 'temp_c invalide' });
   if (b.ecart_mm != null && !num(b.ecart_mm, 0, 5000)) return res.status(400).json({ error: 'ecart_mm invalide' });
-  if (b.distance_mm > c.hauteur_capteur_mm + 50) return res.status(422).json({ error: 'distance plus grande que la cuve (écho parasite ?)' });
+  const maintenant = Date.now(), e = etats.get(c.id);
+  const v = verifier(c, e.dernier, e.candidat, b.distance_mm, b.ecart_mm, maintenant);
+  e.vu = maintenant; e.candidat = v.candidat;
+  e.anomalie = v.raison ? { type: v.raison, depuis: e.anomalie ? e.anomalie.depuis : maintenant } : null;
+  if (v.raison === 'hors_cuve') return res.status(422).json({ error: 'distance plus grande que la cuve (écho parasite ?)' });
+  if (!v.ok) return res.status(202).json({ ok: false, ecartee: v.raison });   // reçue mais pas enregistrée
   const r = calcul(c, b.distance_mm);
-  await pool.query(`INSERT INTO mesures (cuve_id, distance_mm, hauteur_mm, volume_l, pct, temp_c, ecart_mm)
-    VALUES ($1,$2,$3,$4,$5,$6,$7)`, [c.id, b.distance_mm, r.hauteur_mm, r.volume_l, r.pct, b.temp_c ?? null, b.ecart_mm ?? null]);
+  e.dernier = { ts: maintenant, distance_mm: b.distance_mm, ...r };
+  tampon.push({ cuve_id: c.id, ts: maintenant, distance_mm: b.distance_mm, ...r, temp_c: b.temp_c ?? null, ecart_mm: b.ecart_mm ?? null });
+  if (tampon.length > TAMPON_MAX) tampon.shift();
   res.status(201).json({ ok: true, ...r });
 });
 
 // ---------- Lecture (tableau de bord) ----------
-app.get('/api/cuves', auth('lecture'), async (req, res) => {
-  const { rows } = await pool.query(`
-    SELECT c.id, c.nom, c.produit, c.forme, c.diametre_mm, c.longueur_mm, c.largeur_mm, c.hauteur_mm,
-           c.hauteur_capteur_mm, c.capacite_l, c.seuil_bas_pct, c.periode_s,
-           (c.cle_hash IS NOT NULL) AS a_cle, m.ts, m.distance_mm, m.hauteur_mm AS niveau_mm, m.volume_l, m.pct, m.temp_c
-    FROM cuves c LEFT JOIN LATERAL (SELECT * FROM mesures WHERE cuve_id = c.id ORDER BY ts DESC LIMIT 1) m ON true
-    ORDER BY c.nom`);
-  res.json(rows.map(c => ({ ...c, ...etatCuve(c) })));
+app.get('/api/cuves', auth('lecture'), (req, res) => {
+  res.json([...cuves.values()].sort((a, b) => a.nom.localeCompare(b.nom, 'fr')).map(c => {
+    const { cle_hash, table_jauge, cree_le, ...pub } = c, e = etats.get(c.id), d = e.dernier;
+    return { ...pub, a_cle: !!cle_hash, ts: d && new Date(d.ts), distance_mm: d && d.distance_mm, niveau_mm: d && d.hauteur_mm,
+      volume_l: d && d.volume_l, pct: d && d.pct, ...etatCuve(c, e) };
+  }));
 });
 
-const PERIODES = { '24h': ['24 hours', 300], '7j': ['7 days', 1800], '30j': ['30 days', 7200], '1an': ['365 days', 86400] };
+const PERIODES = { '24h': [864e5, 300], '7j': [7 * 864e5, 1800], '30j': [30 * 864e5, 7200], '1an': [365 * 864e5, 86400] };
 app.get('/api/cuves/:id/serie', auth('lecture'), async (req, res) => {
-  const [intervalle, pas] = PERIODES[req.query.periode] || PERIODES['24h'];
-  const { rows } = await pool.query(`
-    SELECT to_timestamp(floor(extract(epoch FROM ts)/$2)*$2) AS t, round(avg(volume_l)) AS v, round(avg(pct)::numeric,1) AS p
-    FROM mesures WHERE cuve_id=$1 AND ts > now() - $3::interval GROUP BY 1 ORDER BY 1`, [req.params.id, pas, intervalle]);
-  res.json(rows);
+  const { id } = req.params, periode = Object.hasOwn(PERIODES, req.query.periode) ? req.query.periode : '24h';
+  if (!cuves.has(id)) return res.status(404).json({ error: 'introuvable' });
+  const [duree, pas] = PERIODES[periode], cle = id + '|' + periode, debut = Date.now() - duree;
+  let c = cacheSeries.get(cle);
+  if (!c || Date.now() - c.lu > PAQUET_MS) {
+    const v = version;
+    const { rows } = await pool.query(`
+      SELECT floor(extract(epoch FROM ts)/$2)::float8 AS k, sum(volume_l)::float8 AS v, sum(pct)::float8 AS p, count(*)::int AS n
+      FROM mesures WHERE cuve_id=$1 AND ts > $3 GROUP BY 1`, [id, pas, new Date(debut).toISOString()]);
+    c = { rows, lu: Date.now() };
+    if (v === version) cacheSeries.set(cle, c);
+  }
+  const g = new Map(c.rows.map(r => [r.k, { ...r }]));   // base + mesures encore en mémoire
+  for (const m of enVol.concat(tampon)) if (m.cuve_id === id && m.ts > debut) {
+    const k = Math.floor(m.ts / 1000 / pas), o = g.get(k) || { k, v: 0, p: 0, n: 0 };
+    o.v += m.volume_l; o.p += m.pct; o.n++; g.set(k, o);
+  }
+  res.json([...g.values()].filter(o => (o.k + 1) * pas * 1000 > debut).sort((a, b) => a.k - b.k)
+    .map(o => ({ t: new Date(o.k * pas * 1000), v: Math.round(o.v / o.n), p: Math.round(o.p / o.n * 10) / 10 })));
 });
 
 // ---------- Administration ----------
-app.get('/api/cuves/:id', auth('admin'), async (req, res) => {
-  const { rows } = await pool.query(`SELECT id, ${COLS.join(',')} FROM cuves WHERE id=$1`, [req.params.id]);
-  rows[0] ? res.json(rows[0]) : res.status(404).json({ error: 'introuvable' });
+function garder(c) {   // après création ou modification : mémoire à jour, dernier niveau recalculé
+  const e = etats.get(c.id) || { dernier: null, vu: null, anomalie: null, candidat: null };
+  if (e.dernier) Object.assign(e.dernier, calcul(c, e.dernier.distance_mm));
+  cuves.set(c.id, c); etats.set(c.id, e);
+  if (!enAlerte.has(c.id)) enAlerte.set(c.id, new Set());
+}
+
+app.get('/api/cuves/:id', auth('admin'), (req, res) => {
+  const c = cuves.get(req.params.id);
+  if (!c) return res.status(404).json({ error: 'introuvable' });
+  const { cle_hash, cree_le, ...pub } = c;
+  res.json(pub);
 });
 
 app.post('/api/cuves', auth('admin'), async (req, res) => {
   const c = validerCuve(req.body || {}, true);
   if (typeof c === 'string') return res.status(400).json({ error: c });
   try {
-    await pool.query(`INSERT INTO cuves (id, ${COLS.join(',')}) VALUES ($1, ${COLS.map((_, i) => '$' + (i + 2)).join(',')})`,
+    const { rows } = await pool.query(`INSERT INTO cuves (id, ${COLS.join(',')}) VALUES ($1, ${COLS.map((_, i) => '$' + (i + 2)).join(',')}) RETURNING *`,
       [c.id, ...COLS.map(k => c[k])]);
+    garder(rows[0]);
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: 'cet identifiant existe déjà' });
     throw e;
@@ -247,18 +380,73 @@ app.post('/api/cuves', auth('admin'), async (req, res) => {
 });
 
 app.put('/api/cuves/:id', auth('admin'), async (req, res) => {
-  const c = validerCuve(req.body || {}, false);
+  const avant = cuves.get(req.params.id), b = { ...req.body };
+  if (!avant) return res.status(404).json({ error: 'introuvable' });
+  if (b.forme === 'table' && !b.table_jauge) b.table_jauge = avant.table_jauge;   // le formulaire ne montre pas la table
+  const c = validerCuve(b, false);
   if (typeof c === 'string') return res.status(400).json({ error: c });
-  const { rowCount } = await pool.query(`UPDATE cuves SET ${COLS.map((k, i) => `${k}=$${i + 2}`).join(',')} WHERE id=$1`,
+  const { rows } = await pool.query(`UPDATE cuves SET ${COLS.map((k, i) => `${k}=$${i + 2}`).join(',')} WHERE id=$1 RETURNING *`,
     [req.params.id, ...COLS.map(k => c[k])]);
-  rowCount ? res.json({ ok: true }) : res.status(404).json({ error: 'introuvable' });
+  if (!rows[0]) return res.status(404).json({ error: 'introuvable' });
+  garder(rows[0]);
+  res.json({ ok: true });
+});
+
+// Suppression définitive (cuve + historique) : le nom exact doit être envoyé pour confirmer.
+app.delete('/api/cuves/:id', auth('admin'), async (req, res) => {
+  const { id } = req.params, c = cuves.get(id);
+  if (!c) return res.status(404).json({ error: 'introuvable' });
+  if ((req.body || {}).nom !== c.nom) return res.status(400).json({ error: 'le nom ne correspond pas, rien n\'est supprimé' });
+  await pool.query('DELETE FROM cuves WHERE id=$1', [id]);
+  cuves.delete(id); etats.delete(id); enAlerte.delete(id); cacheSeries.clear(); version++;
+  tampon = tampon.filter(m => m.cuve_id !== id);
+  res.json({ ok: true });
 });
 
 // Génère (ou remplace) la clé de l'appareil : affichée une seule fois, seule son empreinte est stockée.
 app.post('/api/cuves/:id/cle', auth('admin'), async (req, res) => {
   const cle = crypto.randomBytes(24).toString('base64url');
-  const { rowCount } = await pool.query('UPDATE cuves SET cle_hash=$2 WHERE id=$1', [req.params.id, sha256(cle)]);
-  rowCount ? res.json({ cle }) : res.status(404).json({ error: 'introuvable' });
+  const { rows } = await pool.query('UPDATE cuves SET cle_hash=$2 WHERE id=$1 RETURNING *', [req.params.id, sha256(cle)]);
+  if (!rows[0]) return res.status(404).json({ error: 'introuvable' });
+  garder(rows[0]);
+  res.json({ cle });
+});
+
+// ---------- Téléphones (Telegram) ----------
+// Relier : on ouvre le lien du robot avec un code à usage unique, puis on vérifie que le message est arrivé.
+const limiteTelegram = limiteur(20, 60e3);
+let liaison = null;
+app.use('/api/telegram', auth('admin'), (req, res, next) => {
+  if (!TELEGRAM) return res.status(503).json({ error: 'TELEGRAM_BOT_TOKEN n\'est pas encore configuré dans Render' });
+  if (!limiteTelegram('t')) return res.status(429).json({ error: 'trop de demandes, attends une minute' });
+  next();
+});
+const viaTelegram = f => async (req, res) => {
+  try { await f(req, res); } catch (e) { if (!/^Telegram/.test(e.message)) throw e; res.status(502).json({ error: e.message }); }
+};
+app.post('/api/telegram/relier', viaTelegram(async (req, res) => {
+  const { username } = await telegram('getMe');
+  liaison = { code: crypto.randomBytes(12).toString('base64url'), exp: Date.now() + 10 * 60e3 };
+  res.json({ lien: `https://t.me/${username}?start=${liaison.code}` });
+}));
+app.post('/api/telegram/verifier', viaTelegram(async (req, res) => {
+  if (!liaison || liaison.exp < Date.now()) return res.status(400).json({ error: 'lien expiré, recommence' });
+  const maj = await telegram('getUpdates', { allowed_updates: ['message'] });
+  const m = maj.find(u => u.message && u.message.text === '/start ' + liaison.code);
+  if (!m) return res.status(404).json({ error: 'message pas encore reçu : appuie sur Démarrer dans Telegram' });
+  const id = String(m.message.chat.id);
+  await pool.query('INSERT INTO telephones (chat_id) VALUES ($1) ON CONFLICT DO NOTHING', [id]);
+  telephones.add(id); liaison = null;
+  await telegram('sendMessage', { chat_id: id, text: 'Suivi des cuves : ce téléphone recevra les alertes.' });
+  res.json({ telephones: telephones.size });
+}));
+app.post('/api/telegram/test', viaTelegram(async (req, res) => {
+  const n = await prevenir('Suivi des cuves : ceci est un test.');
+  n ? res.json({ recu: n }) : res.status(502).json({ error: 'message non envoyé' });
+}));
+app.post('/api/telegram/delier', async (req, res) => {
+  await pool.query('DELETE FROM telephones'); telephones.clear();
+  res.json({ telephones: 0 });
 });
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'route inconnue' }));
@@ -269,7 +457,14 @@ app.use((err, req, res, next) => {
 
 const PORT = process.env.PORT || 3000;
 if (require.main === module) {
-  init().then(() => app.listen(PORT, () => console.log('Suivi des cuves sur :' + PORT)))
-    .catch(e => { console.error('Init base', e.message); process.exit(1); });
+  init().then(() => {
+    const serveur = app.listen(PORT, () => console.log('Suivi des cuves sur :' + PORT));
+    setInterval(tour, 60e3);
+    for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, async () => {   // mise à jour ou veille : sauver avant
+      serveur.close();
+      try { await ecrire(); await ecrire(); } catch (e) { console.error('Mesures non sauvées', e.message); }
+      process.exit(0);
+    });
+  }).catch(e => { console.error('Init base', e.message); process.exit(1); });
 }
-module.exports = { app, init, pool };
+module.exports = { app, init, pool, ecrire, compacter, tour };

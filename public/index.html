@@ -16,16 +16,26 @@
 <div id="alertes" role="status"></div>
 <section id="resume" aria-label="Total en stock" hidden></section>
 <main id="liste"></main>
+<section id="tel" hidden>
+  <h2>Alertes sur téléphone</h2>
+  <p id="telEtat"></p>
+  <div id="telActions"></div>
+  <p class="err" id="errTel" role="status"></p>
+</section>
 
 <dialog id="dlg">
   <form id="fCuve" method="dialog">
-    <h2>Nouvelle cuve</h2>
+    <h2 id="titreCuve">Nouvelle cuve</h2>
     <label>Nom <input name="nom" required maxlength="80"></label>
     <label>Identifiant <input name="id" required pattern="[a-z0-9][a-z0-9\-]{1,39}" placeholder="station-a-cuve-1"></label>
     <label>Forme <select name="forme">
       <option value="cyl_horizontal">Cylindre couché</option>
       <option value="cyl_vertical">Cylindre debout</option>
-      <option value="rectangulaire">Rectangulaire</option></select></label>
+      <option value="rectangulaire">Rectangulaire</option>
+      <option value="table" hidden disabled>Table de jauge</option></select></label>
+    <label>Produit <select name="produit">
+      <option value="eau">Eau</option><option value="gasoil">Gasoil</option>
+      <option value="super">Super</option><option value="autre">Autre</option></select></label>
     <div class="g2">
       <label>Diamètre (mm) <input name="diametre_mm" type="number" min="1"></label>
       <label>Longueur (mm) <input name="longueur_mm" type="number" min="1"></label>
@@ -34,6 +44,7 @@
       <label>Capteur → fond (mm) <input name="hauteur_capteur_mm" type="number" min="50" required></label>
       <label>Capacité (L) <input name="capacite_l" type="number" min="1"></label>
       <label>Alerte sous (%) <input name="seuil_bas_pct" type="number" min="0" max="100" value="20"></label>
+      <label>Envoi toutes les (s) <input name="periode_s" type="number" min="5" max="86400" value="60"></label>
     </div>
     <p class="err" id="errCuve"></p>
     <div class="act"><button value="annuler" formnovalidate>Annuler</button><button id="bOk" value="ok">Créer</button></div>
