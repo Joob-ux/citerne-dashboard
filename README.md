@@ -26,6 +26,11 @@ toutes les 30 min (et à l'arrêt), pour laisser la base dormir. Conséquences :
 - `{"echo": false}` : la carte est allumée mais le capteur ne voit rien ; la page le signale au lieu d'afficher « capteur muet ».
 - Moins de 23 cm : mesure gardée, mais le capteur est signalé « à vérifier » (zone aveugle de l'AJ-SR04M).
 
+## Historique
+Niveau sur 24 h, 7 jours, 30 jours ou 1 an. Consommation par jour et remplissages sur 30 jours (`bilan.js`) :
+une remontée de plus de 4 % de la cuve est un remplissage, une plus petite est du bruit. Ce qui est consommé pendant un
+remplissage ne se voit pas ; après une coupure du capteur, la baisse est comptée le jour où il revient.
+
 ## Alertes Telegram
 1. Dans Telegram, écrire à `@BotFather` : `/newbot`, puis copier le jeton dans Render (`TELEGRAM_BOT_TOKEN`).
 2. Dans l'appli, en bas : « Relier un téléphone », appuyer sur Démarrer dans Telegram, puis « C'est fait ».

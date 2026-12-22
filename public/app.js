@@ -129,8 +129,8 @@ function alertesDe(cuves) {
 
 function blocDetail(c) {
   if (!detail || detail.id !== c.id) {
-    const n = el('div', 'detail'), cv = el('canvas'); n.append(el('p', 'legende', 'Niveau sur 24 heures'), cv);
-    detail = { id: c.id, n, cv, t: 0 };
+    const n = el('div', 'detail'), h = blocHistorique(c); n.append(h.n);
+    detail = { id: c.id, n, h, t: 0 };
     if (role === 'admin') {
       const b = el('button', null, c.a_cle ? 'Nouvelle clé capteur' : 'Créer la clé capteur');
       b.onclick = async ev => {
@@ -146,27 +146,121 @@ function blocDetail(c) {
       const w = el('div', 'actions'); w.append(mod, b, sup); n.append(w);
     }
   }
-  if (Date.now() - detail.t > 60000) {   // la courbe est une moyenne par 5 min : 1 fois/min suffit
-    detail.t = Date.now();
-    courbe(c.id, detail.cv).catch(e => { if (e.message !== '401') console.error(e); });
+  if (Date.now() - detail.t > 60000) {   // des moyennes : 1 fois/min suffit
+    detail.t = Date.now(); detail.h.charger();
   }
   return detail.n;
 }
 
-async function courbe(id, cv) {
-  const pts = await api(`/api/cuves/${encodeURIComponent(id)}/serie?periode=24h`);
-  const r = devicePixelRatio || 1, W = cv.clientWidth * r, H = cv.clientHeight * r;
-  cv.width = W; cv.height = H;
-  const g = cv.getContext('2d');
-  if (pts.length < 2) { g.fillStyle = '#6b7280'; g.font = 12 * r + 'px system-ui'; g.fillText('Pas assez de données sur 24 h', 4, H / 2); return; }
-  const t0 = new Date(pts[0].t), t1 = new Date(pts[pts.length - 1].t);
-  g.strokeStyle = '#e5e7eb'; g.beginPath(); g.moveTo(0, H - 1); g.lineTo(W, H - 1); g.stroke();
-  g.strokeStyle = '#0ea5e9'; g.lineWidth = 2 * r; g.beginPath();
-  pts.forEach((p, k) => {
-    const x = (new Date(p.t) - t0) / (t1 - t0 || 1) * W, y = H - (p.p / 100) * (H - 4) - 2;
-    k ? g.lineTo(x, y) : g.moveTo(x, y);
+// ---------- Historique : niveau, consommation par jour, remplissages ----------
+const H = 36e5, J = 24 * H;
+const DUREES = { '24h': ['24 h', J, 5 * 6e4], '7j': ['7 jours', 7 * J, 30 * 6e4], '30j': ['30 jours', 30 * J, 2 * H], '1an': ['1 an', 365 * J, J] };
+const dateFr = (t, o) => new Date(t).toLocaleString('fr-FR', o);
+const jourFr = j => new Date(j + 'T12:00:00Z').toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+let periode = '24h';   // gardée quand on ouvre une autre cuve
+
+function blocHistorique(c) {
+  const n = el('div', 'histo'), choix = el('div', 'periodes'), lecture = el('p', 'lecture'), g = el('div', 'graphe'), b = el('div');
+  choix.setAttribute('role', 'group'); choix.setAttribute('aria-label', 'Période');
+  let pts = [], bil = null, demande = 0;
+  const dessiner = () => { if (g.clientWidth) { graphNiveau(g, lecture, pts, periode, c); if (bil) blocBilan(b, bil); } };
+  const chargerTout = async () => {
+    const id = encodeURIComponent(c.id), moi = ++demande;
+    try {
+      const [s, x] = await Promise.all([api(`/api/cuves/${id}/serie?periode=${periode}`), api(`/api/cuves/${id}/bilan`)]);
+      if (moi !== demande) return;   // une autre période a été choisie entre-temps
+      pts = s.map(p => ({ ...p, t: +new Date(p.t) })); bil = x; dessiner();
+    } catch (e) { if (e.message !== '401' && moi === demande) lecture.textContent = 'Historique indisponible pour le moment.'; }
+  };
+  for (const k in DUREES) {
+    const x = el('button', null, DUREES[k][0]); x.type = 'button'; x.setAttribute('aria-pressed', k === periode);
+    x.onclick = () => { periode = k; for (const y of choix.children) y.setAttribute('aria-pressed', y === x); chargerTout(); };
+    choix.append(x);
+  }
+  n.append(choix, lecture, g, b);
+  let large = 0;
+  new ResizeObserver(() => { if (g.clientWidth !== large) { large = g.clientWidth; dessiner(); } }).observe(g);
+  return { n, charger: chargerTout };
+}
+
+const texte = (x, y, t, ancre = 'start') => { const e = svg('text', { x, y, 'text-anchor': ancre }); e.textContent = t; return e; };
+
+function graphNiveau(g, lecture, pts, per, c) {
+  const [nom, duree, pas] = DUREES[per], W = g.clientWidth, HT = 190, x0 = 44, x1 = W - 10, y0 = 10, y1 = HT - 26;
+  if (!pts.length) { lecture.textContent = 'Aucune mesure sur cette période.'; g.replaceChildren(); return; }
+  const fin = Math.max(Date.now(), pts[pts.length - 1].t), debut = Math.max(fin - duree, Math.min(pts[0].t, fin - Math.min(duree, J)));
+  const X = t => x0 + (Math.max(t, debut) - debut) / (fin - debut) * (x1 - x0), Y = p => y1 - p / 100 * (y1 - y0);
+  const s = svg('svg', { viewBox: `0 0 ${W} ${HT}`, width: W, height: HT, role: 'img', 'aria-label': `Niveau de ${c.nom} sur ${nom}` });
+  for (const p of [0, 50, 100]) s.append(svg('line', { x1: x0, x2: x1, y1: Y(p), y2: Y(p), class: 'grille' }), texte(x0 - 6, Y(p) + 4, p + ' %', 'end'));
+  s.append(svg('line', { x1: x0, x2: x1, y1: Y(c.seuil_bas_pct), y2: Y(c.seuil_bas_pct), class: 'seuil' }));
+  const court = fin - debut <= 1.5 * J, nb = W < 420 ? 3 : 5;
+  for (let i = 0; i < nb; i++) {
+    const t = debut + (fin - debut) * i / (nb - 1);
+    s.append(texte(X(t), HT - 6, dateFr(t, court ? { hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short' }), i === 0 ? 'start' : i === nb - 1 ? 'end' : 'middle'));
+  }
+  // Trou de mesures : le trait est coupé, on n'invente pas de niveau (le détail devient horaire après 7 jours)
+  const trou = Math.max(3 * pas, 3 * c.periode_s * 1000, per === '24h' ? 0 : 3 * H);
+  let d = '';
+  pts.forEach((p, i) => {
+    const suite = i && p.t - pts[i - 1].t <= trou;
+    d += (suite ? 'L' : 'M') + X(p.t).toFixed(1) + ' ' + Y(p.p).toFixed(1);
+    if (!suite && !(pts[i + 1] && pts[i + 1].t - p.t <= trou)) s.append(svg('circle', { cx: X(p.t), cy: Y(p.p), r: 3, class: 'point' }));
   });
-  g.stroke();
+  const repere = svg('line', { y1: y0, y2: y1, class: 'repere', visibility: 'hidden' }), rond = svg('circle', { r: 5, class: 'point', visibility: 'hidden' });
+  s.append(svg('path', { d, class: 'courbe' }), repere, rond);
+  const dire = p => { lecture.textContent = `${dateFr(p.t, per === '1an' ? { day: 'numeric', month: 'long', year: 'numeric' } : { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} : ${Math.round(p.p)} %, ${fmt(p.v)} L`; };
+  const repos = () => { lecture.textContent = 'Touche la courbe pour lire une valeur.'; for (const e of [repere, rond]) e.setAttribute('visibility', 'hidden'); };
+  s.onpointermove = s.onpointerdown = e => {
+    const x = (e.clientX - s.getBoundingClientRect().left) * W / s.getBoundingClientRect().width;
+    const p = pts.reduce((a, q) => Math.abs(X(q.t) - x) < Math.abs(X(a.t) - x) ? q : a);
+    repere.setAttribute('x1', X(p.t)); repere.setAttribute('x2', X(p.t)); rond.setAttribute('cx', X(p.t)); rond.setAttribute('cy', Y(p.p));
+    for (const q of [repere, rond]) q.setAttribute('visibility', 'visible');
+    dire(p);
+  };
+  s.onpointerleave = e => { if (e.pointerType === 'mouse') repos(); };
+  repos(); g.replaceChildren(s);
+}
+
+function blocBilan(n, b) {
+  const ouvert = n.querySelector('details')?.open, connus = b.jours.filter(d => d.litres != null);
+  const chiffres = el('div', 'chiffres');
+  const chiffre = (t, v) => { const d = el('div'); d.append(el('span', null, t), el('strong', null, v)); chiffres.append(d); };
+  chiffre('Consommation moyenne', b.moyenne_l == null ? 'Après 1 jour complet' : fmt(b.moyenne_l) + ' L par jour');
+  if (b.autonomie_j != null) chiffre('Il reste environ', b.autonomie_j < 2 ? Math.round(b.autonomie_j * 24) + ' heures' : b.autonomie_j > 365 ? 'plus d\'un an' : Math.floor(b.autonomie_j) + ' jours');
+  n.replaceChildren(chiffres);
+  if (connus.length) {
+    const W = n.clientWidth, HT = 130, y0 = 18, y1 = HT - 22, max = Math.max(...connus.map(d => d.litres), 1);
+    const pas = Math.min(W / b.jours.length, 48), lire = el('p', 'lecture');
+    const s = svg('svg', { viewBox: `0 0 ${W} ${HT}`, width: W, height: HT, role: 'img', 'aria-label': 'Consommation par jour, détail dans le tableau' });
+    s.append(svg('line', { x1: 0, x2: W, y1, y2: y1, class: 'grille' }));
+    const dire = d => { lire.textContent = `${jourFr(d.jour)} : ${d.litres == null ? 'aucune mesure' : fmt(d.litres) + ' L'}`; };
+    b.jours.forEach((d, i) => {
+      const x = i * pas, h = (d.litres || 0) / max * (y1 - y0), l = Math.max(2, Math.min(24, pas - 2)), r = Math.min(4, h, l / 2), g = x + (pas - l) / 2;
+      const zone = svg('rect', { x, y: 0, width: pas, height: HT, class: 'zone' });
+      if (h > 0) s.append(svg('path', { d: `M${g} ${y1}v${-(h - r)}q0 ${-r} ${r} ${-r}h${l - 2 * r}q${r} 0 ${r} ${r}v${h - r}z`, class: 'barre' }));
+      zone.onpointerenter = zone.onpointerdown = () => dire(d);
+      s.append(zone);
+    });
+    s.append(texte(0, HT - 5, jourFr(b.jours[0].jour)));
+    if (b.jours.length * pas > 220) s.append(texte(b.jours.length * pas, HT - 5, 'aujourd\'hui', 'end'));
+    dire(b.jours[b.jours.length - 1]);
+    n.append(el('h3', null, 'Consommation par jour'), lire, s);
+  }
+  n.append(el('h3', null, 'Remplissages sur 30 jours'));
+  if (!b.remplissages.length) n.append(el('p', 'lecture', 'Aucun remplissage détecté.'));
+  else {
+    const ul = el('ul', 'remplissages');
+    for (const x of b.remplissages.slice(0, 10)) {
+      const li = el('li'); li.append(el('span', null, dateFr(x.t, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })), el('strong', null, '+ ' + fmt(x.litres) + ' L')); ul.append(li);
+    }
+    n.append(ul);
+    if (b.remplissages.length > 10) n.append(el('p', 'lecture', `Et ${b.remplissages.length - 10} autres plus anciens.`));
+  }
+  if (connus.length) {
+    const d = el('details'), t = el('table'), tr = (a, z, tag) => { const r = el('tr'); r.append(el(tag, null, a), el(tag, null, z)); return r; };
+    t.append(tr('Jour', 'Consommation', 'th'), ...[...b.jours].reverse().map(x => tr(jourFr(x.jour), x.litres == null ? 'aucune mesure' : fmt(x.litres) + ' L', 'td')));
+    d.append(el('summary', null, 'Voir le tableau'), t); d.open = !!ouvert; n.append(d);
+  }
 }
 
 let echecs = 0;

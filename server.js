@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { Pool } = require('pg');
 const { calcul } = require('./volume');
 const { verifier } = require('./filtre');
+const { bilan } = require('./bilan');
 const { telegram, conditions, RETOUR, actif: TELEGRAM } = require('./alertes');
 
 const PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER;
@@ -333,10 +334,10 @@ app.get('/api/cuves', auth('lecture'), (req, res) => {
 });
 
 const PERIODES = { '24h': [864e5, 300], '7j': [7 * 864e5, 1800], '30j': [30 * 864e5, 7200], '1an': [365 * 864e5, 86400] };
-app.get('/api/cuves/:id/serie', auth('lecture'), async (req, res) => {
-  const { id } = req.params, periode = Object.hasOwn(PERIODES, req.query.periode) ? req.query.periode : '24h';
-  if (!cuves.has(id)) return res.status(404).json({ error: 'introuvable' });
-  const [duree, pas] = PERIODES[periode], cle = id + '|' + periode, debut = Date.now() - duree;
+
+// Moyennes par tranche de `pas` secondes : base (relue au plus toutes les 30 min) + mesures encore en mémoire
+async function lirePoints(id, duree, pas) {
+  const cle = [id, duree, pas].join('|'), debut = Date.now() - duree;
   let c = cacheSeries.get(cle);
   if (!c || Date.now() - c.lu > PAQUET_MS) {
     const v = version;
@@ -346,13 +347,27 @@ app.get('/api/cuves/:id/serie', auth('lecture'), async (req, res) => {
     c = { rows, lu: Date.now() };
     if (v === version) cacheSeries.set(cle, c);
   }
-  const g = new Map(c.rows.map(r => [r.k, { ...r }]));   // base + mesures encore en mémoire
+  const g = new Map(c.rows.map(r => [r.k, { ...r }]));
   for (const m of enVol.concat(tampon)) if (m.cuve_id === id && m.ts > debut) {
     const k = Math.floor(m.ts / 1000 / pas), o = g.get(k) || { k, v: 0, p: 0, n: 0 };
     o.v += m.volume_l; o.p += m.pct; o.n++; g.set(k, o);
   }
-  res.json([...g.values()].filter(o => (o.k + 1) * pas * 1000 > debut).sort((a, b) => a.k - b.k)
-    .map(o => ({ t: new Date(o.k * pas * 1000), v: Math.round(o.v / o.n), p: Math.round(o.p / o.n * 10) / 10 })));
+  return [...g.values()].filter(o => (o.k + 1) * pas * 1000 > debut).sort((a, b) => a.k - b.k)
+    .map(o => ({ t: o.k * pas * 1000, v: o.v / o.n, p: o.p / o.n }));
+}
+
+app.get('/api/cuves/:id/serie', auth('lecture'), async (req, res) => {
+  const { id } = req.params, periode = Object.hasOwn(PERIODES, req.query.periode) ? req.query.periode : '24h';
+  if (!cuves.has(id)) return res.status(404).json({ error: 'introuvable' });
+  res.json((await lirePoints(id, ...PERIODES[periode])).map(o => ({ t: new Date(o.t), v: Math.round(o.v), p: Math.round(o.p * 10) / 10 })));
+});
+
+app.get('/api/cuves/:id/bilan', auth('lecture'), async (req, res) => {
+  const c = cuves.get(req.params.id);
+  if (!c) return res.status(404).json({ error: 'introuvable' });
+  const pts = await lirePoints(c.id, 31 * 864e5, 600), plein = calcul(c, -1e9).volume_l;
+  const b = bilan(pts, plein * 0.04, Date.now(), 30), d = etats.get(c.id)?.dernier;
+  res.json({ ...b, autonomie_j: d && b.moyenne_l > 0 ? Math.round(d.volume_l / b.moyenne_l * 10) / 10 : null });
 });
 
 // ---------- Administration ----------

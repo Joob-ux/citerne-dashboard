@@ -45,8 +45,18 @@ main{display:grid;gap:16px;padding:20px max(16px,4vw) 40px;grid-template-columns
 .bas{border:2px solid var(--rouge)}.bas .liquide{fill:var(--rouge)}
 .bas .pct{color:var(--rouge)}.bas .badge{background:var(--rouge);color:#fff}
 
-.detail{padding:0 16px 16px}.legende{margin:0 0 4px;font-size:14px;color:var(--gris)}
-canvas{display:block;width:100%;height:110px}
+.detail{padding:0 16px 16px}.periodes{display:flex;flex-wrap:wrap;gap:6px}
+.periodes button{padding:8px 12px}.periodes [aria-pressed=true]{background:var(--bleu);color:#fff;font-weight:600}
+.lecture{margin:8px 0 4px;font-size:14px;color:var(--gris);min-height:1.45em}
+.histo svg{display:block;max-width:100%;touch-action:pan-y}.histo text{font-size:12px;fill:var(--gris)}
+.histo h3{font-size:16px;margin:18px 0 0}
+.grille{stroke:var(--trait);stroke-width:1}.repere{stroke:#4a5b6a;stroke-width:1}
+.courbe{fill:none;stroke:var(--bleu);stroke-width:2;stroke-linejoin:round}.point{fill:var(--bleu);stroke:#fff;stroke-width:2}
+.barre{fill:var(--bleu)}.zone{fill:transparent}.zone:hover{fill:#0f223312}
+.chiffres{display:flex;flex-wrap:wrap;gap:10px 32px;margin-top:14px}.chiffres div{display:grid}.chiffres span{font-size:14px;color:var(--gris)}.chiffres strong{font-size:20px}
+.remplissages{list-style:none;margin:6px 0 0;padding:0}.remplissages li{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--trait)}
+summary{cursor:pointer;padding:12px 0;color:var(--bleu);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:6px 0;border-bottom:1px solid var(--trait)}th:last-child,td:last-child{text-align:right;font-variant-numeric:tabular-nums}
 .cle{font-size:14px;word-break:break-all;background:#fff0c2;padding:8px;border-radius:6px}
 .err{color:var(--rouge);font-size:14px;min-height:1em;margin:0}
 dialog{border:0;border-radius:12px;width:min(440px,94vw);color:inherit}dialog::backdrop{background:#0f223399}
@@ -58,3 +68,5 @@ dialog form{display:grid;gap:10px}label{font-size:14px;display:grid;gap:3px}
 .danger{color:var(--rouge)}
 #tel{padding:20px max(16px,4vw) 40px;border-top:1px solid var(--trait)}#tel p{margin:0;color:var(--gris)}#tel h2{margin-bottom:4px}
 #tel a{color:var(--bleu);font-weight:600}
+.cuve:has(.detail){grid-column:1/-1}
+@media(min-width:900px){.cuve:has(.detail) .resume{max-width:480px}}
