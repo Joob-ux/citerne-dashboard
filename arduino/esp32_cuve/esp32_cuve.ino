@@ -13,7 +13,7 @@
 // ================= A REMPLIR =================
 const char* WIFI_SSID   = "MON_WIFI";
 const char* WIFI_MDP    = "MOT_DE_PASSE_WIFI";
-const char* API_URL     = "https://citerne-dashboard.onrender.com/api/v1/mesures";
+const char* API_URL     = "https://citerne-dashboard.onrender.com/api/v1/mesures";   // sur Vercel : https://<adresse-vercel>/api/v1/mesures
 const char* CLE_CAPTEUR = "COLLER_LA_CLE_ICI";   // generee dans l'appli (toucher la cuve > Creer la cle capteur)
 const unsigned long PERIODE_ENVOI = 60000UL;     // 1 envoi / minute
 

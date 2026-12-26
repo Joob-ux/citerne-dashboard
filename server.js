@@ -4,7 +4,8 @@ const crypto = require('crypto');
 const { Pool } = require('pg');
 const { calcul } = require('./volume');
 
-const PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER;
+const PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER || !!process.env.VERCEL;
+const SERVERLESS = !!process.env.VERCEL;   // Vercel : une fonction par requête, rien de gardé en mémoire
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const VIEW_PASSWORD = process.env.VIEW_PASSWORD || '';      // optionnel : accès lecture seule (client)
 const SESSION_SECRET = process.env.SESSION_SECRET || '';
@@ -20,7 +21,7 @@ const SECRET = SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.PGSSL === 'false' ? false : { rejectUnauthorized: process.env.PGSSL !== 'noverify' },
-  max: 5,
+  max: SERVERLESS ? 1 : 5,
 });
 
 const app = express();
@@ -60,7 +61,14 @@ function limiteur(n, fenetreMs) {
     return e.c <= n;
   };
 }
-const limiteLogin = limiteur(5, 15 * 60e3);
+// Essais de connexion comptés en base : valable aussi en serverless (plusieurs instances)
+async function limiteLogin(ip) {
+  const { rows } = await pool.query(
+    `WITH n AS (INSERT INTO essais_login (ip) VALUES ($1) RETURNING 1)
+     SELECT count(*)::int AS c FROM essais_login WHERE ip = $1 AND ts > now() - interval '15 minutes'`, [String(ip).slice(0, 64)]);
+  if (Math.random() < 0.05) pool.query(`DELETE FROM essais_login WHERE ts < now() - interval '1 day'`).catch(() => {});
+  return rows[0].c < 5;   // le 5e essai compte aussi (l'insertion n'est pas encore visible dans le SELECT)
+}
 const limiteIngest = limiteur(30, 60e3);
 
 // ---------- Session (cookie signé HMAC, httpOnly, SameSite=Strict) ----------
@@ -90,10 +98,10 @@ const auth = role => (req, res, next) => {
   req.session = s; next();
 };
 
-app.post('/api/login', (req, res) => {
-  if (!limiteLogin(req.ip)) return res.status(429).json({ error: 'trop de tentatives, réessaie dans 15 min' });
+app.post('/api/login', async (req, res) => {
+  if (!(await limiteLogin(req.ip))) return res.status(429).json({ error: 'trop de tentatives, réessaie dans 15 min' });
   const pw = String((req.body || {}).password || '');
-  if (!ADMIN_OK && !VIEW_PASSWORD) return res.status(503).json({ error: 'mot de passe pas encore configuré dans Render (ADMIN_PASSWORD)' });
+  if (!ADMIN_OK && !VIEW_PASSWORD) return res.status(503).json({ error: 'mot de passe pas encore configuré (ADMIN_PASSWORD)' });
   let role = null;
   if (ADMIN_OK && egal(pw, ADMIN_PASSWORD)) role = 'admin';
   else if (VIEW_PASSWORD && egal(pw, VIEW_PASSWORD)) role = 'lecture';
@@ -132,7 +140,9 @@ async function init() {
       distance_mm REAL NOT NULL, hauteur_mm REAL NOT NULL, volume_l REAL NOT NULL, pct REAL NOT NULL,
       temp_c REAL, ecart_mm REAL
     );
-    CREATE INDEX IF NOT EXISTS mesures_cuve_ts ON mesures (cuve_id, ts DESC);`);
+    CREATE INDEX IF NOT EXISTS mesures_cuve_ts ON mesures (cuve_id, ts DESC);
+    CREATE TABLE IF NOT EXISTS essais_login (ip TEXT NOT NULL, ts TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE INDEX IF NOT EXISTS essais_login_ip_ts ON essais_login (ip, ts);`);
   const { rowCount } = await pool.query('SELECT 1 FROM cuves LIMIT 1');
   if (!rowCount) { // cuve de départ (clé à générer depuis l'appli)
     await pool.query(`INSERT INTO cuves (id, nom, forme, diametre_mm, longueur_mm, hauteur_capteur_mm, capacite_l)
